@@ -2,6 +2,7 @@ import base64
 from datetime import timedelta
 import hashlib
 import secrets
+import uuid
 import bcrypt
 from django.utils import timezone
 from rest_framework_simplejwt.tokens import AccessToken
@@ -14,12 +15,13 @@ from .background_jobs import (
 )
 from .exceptions import (
     ConflictException,
+    ForbiddenException,
     InvalidCredentialsException,
     InvalidRefreshTokenException,
     NotFoundException,
     ValidationException,
 )
-from .models import UserRole
+from .models import Authority, RoleAuthorities, UserRole
 from .repositories import (
     CourseRepository,
     EnrollmentRepository,
@@ -35,6 +37,41 @@ DUMMY_PASSWORD_HASH = bcrypt.hashpw(
 )
 
 
+class CurrentActor:
+    def __init__(self, user_id: uuid.UUID, authorities: list[str]):
+        self.user_id = user_id
+        self.authorities = list(authorities)
+
+    def has(self, authority: str) -> bool:
+        return authority in self.authorities
+
+    def require(self, *authorities: str) -> None:
+        if not any(self.has(a) for a in authorities):
+            raise ForbiddenException("The required authority is missing.")
+
+    def require_owner_or_any(self, owner_id, own_authority: str, any_authority: str) -> None:
+        is_owner = owner_id is not None and str(owner_id) == str(self.user_id)
+        if not self.has(any_authority) and not (self.has(own_authority) and is_owner):
+            raise ForbiddenException("You do not have permission for this resource.")
+
+    @staticmethod
+    def from_request(request) -> "CurrentActor":
+        token = getattr(request, "auth", None)
+        if not token:
+            raise InvalidCredentialsException("Authentication token is required.")
+        raw_sub = token.get("sub")
+        try:
+            user_id = uuid.UUID(str(raw_sub))
+        except (ValueError, TypeError):
+            raise InvalidCredentialsException("Invalid token subject.")
+        if user_id == uuid.UUID(int=0):
+            raise InvalidCredentialsException("Invalid token subject.")
+        raw_authorities = token.get("authority", [])
+        if isinstance(raw_authorities, str):
+            raw_authorities = [raw_authorities]
+        return CurrentActor(user_id=user_id, authorities=list(raw_authorities))
+
+
 class CourseService:
     @staticmethod
     def get_courses():
@@ -48,8 +85,29 @@ class CourseService:
         return course
 
     @staticmethod
-    def upload_cover(pk, file):
+    def create_course(serializer, actor: CurrentActor):
+        actor.require(Authority.EVENTS_CREATE)
+        if UserRepository.get_by_id(actor.user_id) is None:
+            raise NotFoundException("The authenticated account no longer exists.")
+        return serializer.save(organizer_id=actor.user_id)
+
+    @staticmethod
+    def check_update_access(course, actor: CurrentActor):
+        actor.require_owner_or_any(
+            course.organizer_id,
+            Authority.EVENTS_UPDATE_OWN,
+            Authority.EVENTS_UPDATE_ANY,
+        )
+
+    @staticmethod
+    def upload_cover(pk, file, actor: CurrentActor):
+        actor.require(Authority.EVENTS_COVER_OWN, Authority.EVENTS_COVER_ANY)
         course = CourseService.get_course_or_404(pk)
+        actor.require_owner_or_any(
+            course.organizer_id,
+            Authority.EVENTS_COVER_OWN,
+            Authority.EVENTS_COVER_ANY,
+        )
         previous_cover = course.cover_image_path
         new_cover = LocalCoverImageStorage.save(file)
         try:
@@ -73,14 +131,21 @@ class CourseService:
         return path, content_type
 
     @staticmethod
-    def delete_cover(pk):
+    def delete_cover(pk, actor: CurrentActor):
+        actor.require(Authority.EVENTS_COVER_OWN, Authority.EVENTS_COVER_ANY)
         course = CourseService.get_course_or_404(pk)
+        actor.require_owner_or_any(
+            course.organizer_id,
+            Authority.EVENTS_COVER_OWN,
+            Authority.EVENTS_COVER_ANY,
+        )
         if course.cover_image_path:
             LocalCoverImageStorage.delete(course.cover_image_path)
             CourseRepository.update_cover(course, None)
 
     @staticmethod
-    def delete_course(course):
+    def delete_course(course, actor: CurrentActor):
+        actor.require(Authority.EVENTS_DELETE_ANY)
         if course.cover_image_path:
             LocalCoverImageStorage.delete(course.cover_image_path)
         CourseRepository.delete(course)
@@ -88,22 +153,45 @@ class CourseService:
 
 class EnrollmentService:
     @staticmethod
-    def get_course_enrollments(course_id):
-        CourseService.get_course_or_404(course_id)
-        return EnrollmentRepository.get_for_course(course_id)
+    def get_course_enrollments(course_id, actor: CurrentActor):
+        actor.require(
+            Authority.REGISTRATIONS_READ_OWN,
+            Authority.REGISTRATIONS_READ_EVENT,
+            Authority.REGISTRATIONS_READ_ANY,
+        )
+        course = CourseService.get_course_or_404(course_id)
+        is_owner = course.organizer_id is not None and str(course.organizer_id) == str(actor.user_id)
+        can_read_event = actor.has(Authority.REGISTRATIONS_READ_ANY) or (
+            actor.has(Authority.REGISTRATIONS_READ_EVENT) and is_owner
+        )
+        if not can_read_event and not actor.has(Authority.REGISTRATIONS_READ_OWN):
+            raise ForbiddenException("You cannot read registrations for this event.")
+        return EnrollmentRepository.get_for_course(
+            course_id,
+            user_id=None if can_read_event else actor.user_id,
+        )
 
     @staticmethod
-    def register_student(course_id, student_name, student_email):
+    def register_student(course_id, actor: CurrentActor):
+        actor.require(Authority.REGISTRATIONS_CREATE_OWN)
+        user = UserRepository.get_by_id(actor.user_id)
+        if user is None:
+            raise NotFoundException("The authenticated account no longer exists.")
         course = CourseService.get_course_or_404(course_id)
-        email = student_email.strip().lower()
-        if EnrollmentRepository.exists(course_id, email):
-            raise ConflictException("This attendee is already registered for the course.")
+        if EnrollmentRepository.exists(course_id, actor.user_id):
+            raise ConflictException(f"Attendee '{user.email}' is already registered for event '{course_id}'.")
         if EnrollmentRepository.count(course_id) >= 10:
             raise ValidationException("The course is at full capacity.")
-        enrollment = EnrollmentRepository.create(course, student_name, email)
+        enrollment = EnrollmentRepository.create(
+            course=course,
+            user_id=user.id,
+            student_name=user.first_name,
+            student_email=user.email,
+        )
         job_id = job_status_store.create_job()
         status_store = job_status_store
         sender = confirmation_sender
+        email = user.email
         background_task_queue.enqueue(
             lambda stopping_event: EnrollmentService.process_confirmation_job(
                 job_id,
@@ -134,10 +222,12 @@ class JwtTokenService:
     def generate_access_token(user, roles=None):
         if roles is None:
             roles = list(dict.fromkeys(r.role for r in user.roles.all()))
+        authorities = RoleAuthorities.for_roles(roles)
         token = AccessToken()
         token["sub"] = str(user.id)
         token["email"] = user.email
         token["role"] = roles
+        token["authority"] = authorities
         token["nbf"] = token["iat"]
         return str(token), AppOptions.JWT_EXPIRY_MINUTES * 60
 
@@ -228,3 +318,12 @@ class AuthService:
             "displayName": display_name,
             "roles": roles,
         }
+
+
+class UserRoleService:
+    @staticmethod
+    def set_organizer(user_id, granted: bool, actor: CurrentActor):
+        actor.require(Authority.USERS_ROLES_MANAGE)
+        if UserRepository.get_by_id(user_id) is None:
+            raise NotFoundException("The user does not exist.")
+        UserRepository.set_organizer(user_id, granted)

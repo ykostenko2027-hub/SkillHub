@@ -16,7 +16,18 @@ from .background_jobs import (
     confirmation_sender,
     job_status_store,
 )
-from .models import AppUser, Category, Course, Enrollment, RefreshToken, UserRoleAssignment
+from .models import (
+    AppUser,
+    Authority,
+    Category,
+    Course,
+    Enrollment,
+    RefreshToken,
+    RoleAuthorities,
+    UserRole,
+    UserRoleAssignment,
+)
+from .repositories import UserRepository
 from .services import AuthService
 from .storage import LocalCoverImageStorage
 
@@ -65,13 +76,15 @@ class ConfigurationTests(TestCase):
 class ErrorHandlingAndApiTests(TestCase):
     def setUp(self):
         self.client = APIClient()
-        AuthService.register("tester@example.com", "Password1", "Test", "User")
+        user_dto = AuthService.register("tester@example.com", "Password1", "Test", "User")
+        UserRepository.grant_role(uuid.UUID(user_dto["id"]), UserRole.ORGANIZER)
         tokens = AuthService.login("tester@example.com", "Password1")
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {tokens['accessToken']}")
         self.category = Category.objects.create(name="IT")
         self.course = Course.objects.create(
             title="Python",
             category=self.category,
+            organizer_id=uuid.UUID(user_dto["id"]),
             price=100.0,
         )
 
@@ -92,8 +105,8 @@ class ErrorHandlingAndApiTests(TestCase):
 
     def test_validation_error_returns_400(self):
         response = self.client.post(
-            f"/api/courses/{self.course.id}/enrollments/",
-            {"student_name": "Ivan"},
+            "/api/courses/",
+            {"title": ""},
             format="json",
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
@@ -265,9 +278,6 @@ class ErrorHandlingAndApiTests(TestCase):
 class BackgroundJobsTests(TestCase):
     def setUp(self):
         self.client = APIClient()
-        AuthService.register("bg@example.com", "Password1", "Bg", "User")
-        tokens = AuthService.login("bg@example.com", "Password1")
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {tokens['accessToken']}")
         self.category = Category.objects.create(name="DevOps")
         self.course = Course.objects.create(
             title="Kubernetes",
@@ -302,10 +312,13 @@ class BackgroundJobsTests(TestCase):
         self.assertIsNone(store.get_status(random_id))
 
     def test_create_enrollment_enqueues_background_task_and_finishes_done(self):
+        AuthService.register("oksana@example.com", "Password1", "Oksana", "Koval")
+        tokens = AuthService.login("oksana@example.com", "Password1")
         response = self.client.post(
             f"/api/courses/{self.course.id}/enrollments/",
-            {"student_name": "Oksana", "student_email": "oksana@example.com"},
+            {},
             format="json",
+            HTTP_AUTHORIZATION=f"Bearer {tokens['accessToken']}",
         )
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         self.assertIn("jobId", response.data)
@@ -334,10 +347,13 @@ class BackgroundJobsTests(TestCase):
         self.assertIn(non_existent_id, response.data["detail"])
 
     def test_failed_job_and_worker_resilience(self):
+        AuthService.register("fail@example.com", "Password1", "Failing", "Student")
+        fail_tokens = AuthService.login("fail@example.com", "Password1")
         response_failed = self.client.post(
             f"/api/courses/{self.course.id}/enrollments/",
-            {"student_name": "Failing Student", "student_email": "fail@example.com"},
+            {},
             format="json",
+            HTTP_AUTHORIZATION=f"Bearer {fail_tokens['accessToken']}",
         )
         self.assertEqual(response_failed.status_code, status.HTTP_201_CREATED)
         failed_job_id = response_failed.data["jobId"]
@@ -351,10 +367,13 @@ class BackgroundJobsTests(TestCase):
             time.sleep(0.05)
         self.assertEqual(final_status_failed, BackgroundJobStatus.FAILED)
 
+        AuthService.register("success@example.com", "Password1", "Successful", "Student")
+        ok_tokens = AuthService.login("success@example.com", "Password1")
         response_ok = self.client.post(
             f"/api/courses/{self.course.id}/enrollments/",
-            {"student_name": "Successful Student", "student_email": "success@example.com"},
+            {},
             format="json",
+            HTTP_AUTHORIZATION=f"Bearer {ok_tokens['accessToken']}",
         )
         self.assertEqual(response_ok.status_code, status.HTTP_201_CREATED)
         ok_job_id = response_ok.data["jobId"]
@@ -369,10 +388,13 @@ class BackgroundJobsTests(TestCase):
         self.assertEqual(final_status_ok, BackgroundJobStatus.DONE)
 
     def test_in_memory_job_lost_after_store_cleared(self):
+        AuthService.register("memory@example.com", "Password1", "Memory", "Test")
+        mem_tokens = AuthService.login("memory@example.com", "Password1")
         response = self.client.post(
             f"/api/courses/{self.course.id}/enrollments/",
-            {"student_name": "Memory Test", "student_email": "memory@example.com"},
+            {},
             format="json",
+            HTTP_AUTHORIZATION=f"Bearer {mem_tokens['accessToken']}",
         )
         job_id = response.data["jobId"]
         job_status_store.clear()
@@ -591,6 +613,16 @@ class JwtAndRefreshTokenTests(TestCase):
         )
         self.assertEqual(unauth_course.status_code, status.HTTP_401_UNAUTHORIZED)
 
+        attendee_tokens = self._login()
+        attendee_create = self.client.post(
+            "/api/courses/",
+            {"title": "JWT Course", "category": self.category.id, "price": "100.00"},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {attendee_tokens['accessToken']}",
+        )
+        self.assertEqual(attendee_create.status_code, status.HTTP_403_FORBIDDEN)
+
+        UserRepository.grant_role(uuid.UUID(self.user_dto["id"]), UserRole.ORGANIZER)
         tokens = self._login()
         auth_header = f"Bearer {tokens['accessToken']}"
         created = self.client.post(
@@ -607,7 +639,7 @@ class JwtAndRefreshTokenTests(TestCase):
 
         unauth_enroll = self.client.post(
             f"/api/courses/{course_id}/enrollments/",
-            {"student_name": "Олена", "student_email": "jwt@example.com"},
+            {},
             format="json",
         )
         self.assertEqual(unauth_enroll.status_code, status.HTTP_401_UNAUTHORIZED)
@@ -679,3 +711,176 @@ class JwtAndRefreshTokenTests(TestCase):
             format="json",
         )
         self.assertEqual(other_session_refresh.status_code, status.HTTP_200_OK)
+
+
+class PermissionsAndOwnershipTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.category = Category.objects.create(name="Backend")
+
+        self.admin_dto = AuthService.register("admin@example.com", "Password1", "Admin", "One")
+        UserRepository.grant_role(uuid.UUID(self.admin_dto["id"]), UserRole.ADMIN)
+        self.admin_tokens = AuthService.login("admin@example.com", "Password1")
+
+        self.org1_dto = AuthService.register("org1@example.com", "Password1", "Олена", "Коваль")
+        self.org2_dto = AuthService.register("org2@example.com", "Password1", "Андрій", "Мельник")
+        self.att_dto = AuthService.register("att@example.com", "Password1", "Іван", "Студент")
+
+    def test_role_authorities_mapping(self):
+        self.assertEqual(len(RoleAuthorities.for_role(UserRole.ATTENDEE)), 2)
+        self.assertEqual(len(RoleAuthorities.for_role(UserRole.ORGANIZER)), 4)
+        self.assertEqual(len(RoleAuthorities.for_role(UserRole.ADMIN)), 11)
+        self.assertEqual(RoleAuthorities.for_role("Unknown"), [])
+        combined = RoleAuthorities.for_roles([UserRole.ATTENDEE, UserRole.ADMIN])
+        self.assertEqual(len(combined), 11)
+
+    def test_admin_manages_organizer_role_and_jwt_snapshot_behavior(self):
+        att_tokens = AuthService.login("att@example.com", "Password1")
+        forbidden_grant = self.client.put(
+            f"/users/{self.org1_dto['id']}/roles/Organizer",
+            HTTP_AUTHORIZATION=f"Bearer {att_tokens['accessToken']}",
+        )
+        self.assertEqual(forbidden_grant.status_code, status.HTTP_403_FORBIDDEN)
+
+        bad_role = self.client.put(
+            f"/users/{self.org1_dto['id']}/roles/Admin",
+            HTTP_AUTHORIZATION=f"Bearer {self.admin_tokens['accessToken']}",
+        )
+        self.assertEqual(bad_role.status_code, status.HTTP_400_BAD_REQUEST)
+
+        old_org1_tokens = AuthService.login("org1@example.com", "Password1")
+
+        grant_res = self.client.put(
+            f"/users/{self.org1_dto['id']}/roles/Organizer",
+            HTTP_AUTHORIZATION=f"Bearer {self.admin_tokens['accessToken']}",
+        )
+        self.assertEqual(grant_res.status_code, status.HTTP_204_NO_CONTENT)
+
+        grant_again = self.client.put(
+            f"/users/{self.org1_dto['id']}/roles/Organizer",
+            HTTP_AUTHORIZATION=f"Bearer {self.admin_tokens['accessToken']}",
+        )
+        self.assertEqual(grant_again.status_code, status.HTTP_204_NO_CONTENT)
+
+        old_me = self.client.get(
+            "/auth/me",
+            HTTP_AUTHORIZATION=f"Bearer {old_org1_tokens['accessToken']}",
+        )
+        self.assertNotIn(Authority.EVENTS_CREATE, old_me.data["authorities"])
+
+        refreshed = self.client.post(
+            "/auth/refresh",
+            {"refreshToken": old_org1_tokens["refreshToken"]},
+            format="json",
+        )
+        new_me = self.client.get(
+            "/auth/me",
+            HTTP_AUTHORIZATION=f"Bearer {refreshed.data['accessToken']}",
+        )
+        self.assertIn(Authority.EVENTS_CREATE, new_me.data["authorities"])
+        self.assertIn(Authority.REGISTRATIONS_CREATE_OWN, new_me.data["authorities"])
+
+        revoke_res = self.client.delete(
+            f"/users/{self.org1_dto['id']}/roles/Organizer",
+            HTTP_AUTHORIZATION=f"Bearer {self.admin_tokens['accessToken']}",
+        )
+        self.assertEqual(revoke_res.status_code, status.HTTP_204_NO_CONTENT)
+
+        after_revoke_refresh = self.client.post(
+            "/auth/refresh",
+            {"refreshToken": refreshed.data["refreshToken"]},
+            format="json",
+        )
+        after_me = self.client.get(
+            "/auth/me",
+            HTTP_AUTHORIZATION=f"Bearer {after_revoke_refresh.data['accessToken']}",
+        )
+        self.assertNotIn(Authority.EVENTS_CREATE, after_me.data["authorities"])
+
+    def test_ownership_checks_and_filtered_enrollment_reading(self):
+        UserRepository.grant_role(uuid.UUID(self.org1_dto["id"]), UserRole.ORGANIZER)
+        UserRepository.grant_role(uuid.UUID(self.org2_dto["id"]), UserRole.ORGANIZER)
+        org1_tokens = AuthService.login("org1@example.com", "Password1")
+        org2_tokens = AuthService.login("org2@example.com", "Password1")
+        att_tokens = AuthService.login("att@example.com", "Password1")
+
+        create_res = self.client.post(
+            "/api/courses/",
+            {"title": "Auth Workshop", "category": self.category.id, "price": "50.00"},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {org1_tokens['accessToken']}",
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
+        course_id = create_res.data["id"]
+        self.assertEqual(str(create_res.data["organizer_id"]), self.org1_dto["id"])
+
+        own_update = self.client.put(
+            f"/api/courses/{course_id}/",
+            {"title": "Updated by Owner", "category": self.category.id, "price": "60.00"},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {org1_tokens['accessToken']}",
+        )
+        self.assertEqual(own_update.status_code, status.HTTP_200_OK)
+
+        other_update = self.client.put(
+            f"/api/courses/{course_id}/",
+            {"title": "Hacked by Org2", "category": self.category.id, "price": "0.00"},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {org2_tokens['accessToken']}",
+        )
+        self.assertEqual(other_update.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(Course.objects.get(id=course_id).title, "Updated by Owner")
+
+        admin_update = self.client.put(
+            f"/api/courses/{course_id}/",
+            {"title": "Updated by Admin", "category": self.category.id, "price": "70.00"},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {self.admin_tokens['accessToken']}",
+        )
+        self.assertEqual(admin_update.status_code, status.HTTP_200_OK)
+
+        org_delete = self.client.delete(
+            f"/api/courses/{course_id}/",
+            HTTP_AUTHORIZATION=f"Bearer {org1_tokens['accessToken']}",
+        )
+        self.assertEqual(org_delete.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.post(
+            f"/api/courses/{course_id}/enrollments/",
+            {},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {att_tokens['accessToken']}",
+        )
+        self.client.post(
+            f"/api/courses/{course_id}/enrollments/",
+            {},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {org2_tokens['accessToken']}",
+        )
+
+        detail_res = self.client.get(f"/api/courses/{course_id}/")
+        self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_res.data["registrationCount"], 2)
+        self.assertNotIn("enrollments", detail_res.data)
+
+        att_list = self.client.get(
+            f"/api/courses/{course_id}/enrollments/",
+            HTTP_AUTHORIZATION=f"Bearer {att_tokens['accessToken']}",
+        )
+        self.assertEqual(att_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(att_list.data), 1)
+        self.assertEqual(att_list.data[0]["student_email"], "att@example.com")
+
+        owner_list = self.client.get(
+            f"/api/courses/{course_id}/enrollments/",
+            HTTP_AUTHORIZATION=f"Bearer {org1_tokens['accessToken']}",
+        )
+        self.assertEqual(owner_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(owner_list.data), 2)
+
+        admin_list = self.client.get(
+            f"/api/courses/{course_id}/enrollments/",
+            HTTP_AUTHORIZATION=f"Bearer {self.admin_tokens['accessToken']}",
+        )
+        self.assertEqual(admin_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(admin_list.data), 2)

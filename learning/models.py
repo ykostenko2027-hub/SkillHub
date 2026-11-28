@@ -16,6 +16,13 @@ class Course(models.Model):
     title = models.CharField(max_length=200, db_index=True)
     description = models.TextField(blank=True, default="")
     category = models.ForeignKey(Category, on_delete=models.CASCADE, related_name="courses")
+    organizer = models.ForeignKey(
+        "AppUser",
+        on_delete=models.RESTRICT,
+        null=True,
+        blank=True,
+        related_name="organized_courses",
+    )
     price = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     cover_image_path = models.CharField(max_length=255, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
@@ -38,6 +45,13 @@ class Enrollment(models.Model):
     ]
 
     course = models.ForeignKey(Course, on_delete=models.CASCADE, related_name="enrollments")
+    user = models.ForeignKey(
+        "AppUser",
+        on_delete=models.RESTRICT,
+        null=True,
+        blank=True,
+        related_name="enrollments",
+    )
     student_name = models.CharField(max_length=100)
     student_email = models.EmailField(max_length=320)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Pending")
@@ -60,6 +74,61 @@ class UserRole:
         (ORGANIZER, ORGANIZER),
         (ADMIN, ADMIN),
     ]
+
+
+class Authority:
+    REGISTRATIONS_CREATE_OWN = "RegistrationsCreateOwn"
+    REGISTRATIONS_READ_OWN = "RegistrationsReadOwn"
+    EVENTS_CREATE = "EventsCreate"
+    EVENTS_UPDATE_OWN = "EventsUpdateOwn"
+    EVENTS_COVER_OWN = "EventsCoverOwn"
+    REGISTRATIONS_READ_EVENT = "RegistrationsReadEvent"
+    EVENTS_UPDATE_ANY = "EventsUpdateAny"
+    EVENTS_COVER_ANY = "EventsCoverAny"
+    EVENTS_DELETE_ANY = "EventsDeleteAny"
+    REGISTRATIONS_READ_ANY = "RegistrationsReadAny"
+    USERS_ROLES_MANAGE = "UsersRolesManage"
+
+
+class RoleAuthorities:
+    @staticmethod
+    def for_role(role):
+        if role == UserRole.ATTENDEE:
+            return [
+                Authority.REGISTRATIONS_CREATE_OWN,
+                Authority.REGISTRATIONS_READ_OWN,
+            ]
+        if role == UserRole.ORGANIZER:
+            return [
+                Authority.EVENTS_CREATE,
+                Authority.EVENTS_UPDATE_OWN,
+                Authority.EVENTS_COVER_OWN,
+                Authority.REGISTRATIONS_READ_EVENT,
+            ]
+        if role == UserRole.ADMIN:
+            return [
+                Authority.REGISTRATIONS_CREATE_OWN,
+                Authority.REGISTRATIONS_READ_OWN,
+                Authority.EVENTS_CREATE,
+                Authority.EVENTS_UPDATE_OWN,
+                Authority.EVENTS_COVER_OWN,
+                Authority.REGISTRATIONS_READ_EVENT,
+                Authority.EVENTS_UPDATE_ANY,
+                Authority.EVENTS_COVER_ANY,
+                Authority.EVENTS_DELETE_ANY,
+                Authority.REGISTRATIONS_READ_ANY,
+                Authority.USERS_ROLES_MANAGE,
+            ]
+        return []
+
+    @staticmethod
+    def for_roles(roles):
+        result = []
+        for role in roles:
+            for auth in RoleAuthorities.for_role(role):
+                if auth not in result:
+                    result.append(auth)
+        return result
 
 
 class AppUser(models.Model):

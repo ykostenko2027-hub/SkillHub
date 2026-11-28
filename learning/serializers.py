@@ -121,6 +121,7 @@ class CurrentUserDtoSerializer(serializers.Serializer):
     id = serializers.CharField()
     email = serializers.EmailField()
     roles = serializers.ListField(child=serializers.CharField())
+    authorities = serializers.ListField(child=serializers.CharField())
 
 
 class RefreshTokenRequestSerializer(serializers.Serializer):
@@ -185,7 +186,9 @@ class CourseListSerializer(serializers.ModelSerializer):
 
 class CourseDetailSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True)
-    enrollments = EnrollmentSerializer(many=True, read_only=True)
+    organizer_id = serializers.UUIDField(read_only=True)
+    enrollment_count = serializers.SerializerMethodField()
+    registrationCount = serializers.SerializerMethodField()
     cover_image_url = serializers.SerializerMethodField()
 
     class Meta:
@@ -197,10 +200,20 @@ class CourseDetailSerializer(serializers.ModelSerializer):
             "price",
             "category",
             "category_name",
+            "organizer_id",
+            "enrollment_count",
+            "registrationCount",
             "cover_image_url",
             "created_at",
-            "enrollments",
         ]
+
+    def get_enrollment_count(self, obj) -> int:
+        if hasattr(obj, "enrollment_count"):
+            return obj.enrollment_count
+        return obj.enrollments.count()
+
+    def get_registrationCount(self, obj) -> int:
+        return self.get_enrollment_count(obj)
 
     def get_cover_image_url(self, obj) -> str | None:
         if obj.cover_image_path:

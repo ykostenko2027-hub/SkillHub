@@ -9,6 +9,7 @@ from .views import (
     auth_refresh,
     auth_register,
     job_status,
+    manage_user_role,
 )
 
 router = DefaultRouter()
@@ -21,6 +22,7 @@ urlpatterns = [
     re_path(r"^auth/me/?$", auth_me, name="api-auth-me"),
     re_path(r"^auth/refresh/?$", auth_refresh, name="api-auth-refresh"),
     re_path(r"^auth/logout/?$", auth_logout, name="api-auth-logout"),
+    re_path(r"^users/(?P<user_id>[^/]+)/roles/(?P<role>[^/]+)/?$", manage_user_role, name="api-manage-user-role"),
     re_path(r"^jobs/(?P<job_id>[^/]+)/?$", job_status, name="api-job-status"),
     path("", include(router.urls)),
 ]

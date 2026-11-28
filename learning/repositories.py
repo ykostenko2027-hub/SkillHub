@@ -1,7 +1,7 @@
 from django.db import IntegrityError, transaction
 from django.db.models import Count
 from .exceptions import ConflictException, InvalidRefreshTokenException
-from .models import AppUser, Course, Enrollment, RefreshToken, UserRoleAssignment
+from .models import AppUser, Course, Enrollment, RefreshToken, UserRole, UserRoleAssignment
 
 
 class CourseRepository:
@@ -17,7 +17,7 @@ class CourseRepository:
     def get_by_id(pk):
         return (
             Course.objects.select_related("category")
-            .prefetch_related("enrollments")
+            .annotate(enrollment_count=Count("enrollments"))
             .filter(id=pk)
             .first()
         )
@@ -35,14 +35,17 @@ class CourseRepository:
 
 class EnrollmentRepository:
     @staticmethod
-    def get_for_course(course_id):
-        return Enrollment.objects.filter(course_id=course_id).order_by("-enrolled_at", "id")
+    def get_for_course(course_id, user_id=None):
+        queryset = Enrollment.objects.filter(course_id=course_id)
+        if user_id is not None:
+            queryset = queryset.filter(user_id=user_id)
+        return queryset.order_by("enrolled_at", "id")
 
     @staticmethod
-    def exists(course_id, student_email):
+    def exists(course_id, user_id):
         return Enrollment.objects.filter(
             course_id=course_id,
-            student_email=student_email,
+            user_id=user_id,
         ).exists()
 
     @staticmethod
@@ -50,9 +53,10 @@ class EnrollmentRepository:
         return Enrollment.objects.filter(course_id=course_id).count()
 
     @staticmethod
-    def create(course, student_name, student_email):
+    def create(course, user_id, student_name, student_email):
         return Enrollment.objects.create(
             course=course,
+            user_id=user_id,
             student_name=student_name.strip(),
             student_email=student_email.strip(),
         )
@@ -64,6 +68,14 @@ class UserRepository:
         return (
             AppUser.objects.prefetch_related("roles")
             .filter(email=email)
+            .first()
+        )
+
+    @staticmethod
+    def get_by_id(user_id):
+        return (
+            AppUser.objects.prefetch_related("roles")
+            .filter(id=user_id)
             .first()
         )
 
@@ -82,6 +94,26 @@ class UserRepository:
                 return user
         except IntegrityError:
             raise ConflictException("An account with this email already exists.")
+
+    @staticmethod
+    def set_organizer(user_id, granted):
+        if granted:
+            UserRoleAssignment.objects.get_or_create(
+                user_id=user_id,
+                role=UserRole.ORGANIZER,
+            )
+        else:
+            UserRoleAssignment.objects.filter(
+                user_id=user_id,
+                role=UserRole.ORGANIZER,
+            ).delete()
+
+    @staticmethod
+    def grant_role(user_id, role):
+        UserRoleAssignment.objects.get_or_create(
+            user_id=user_id,
+            role=role,
+        )
 
 
 class RefreshTokenRepository:

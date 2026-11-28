@@ -27,6 +27,10 @@ class InvalidRefreshTokenException(Exception):
     pass
 
 
+class ForbiddenException(Exception):
+    pass
+
+
 def rfc7807_exception_handler(exc, context):
     request = context.get("request")
     path = request.path if request else ""
@@ -56,11 +60,22 @@ def rfc7807_exception_handler(exc, context):
         status_code = 401
         title = "Invalid refresh token"
         detail = str(exc) or "Invalid or expired refresh token."
+    elif isinstance(exc, ForbiddenException):
+        status_code = 403
+        title = "Forbidden"
+        detail = str(exc) or "You do not have permission for this resource."
     else:
         response = exception_handler(exc, context)
         if response is not None:
             status_code = response.status_code
-            title = "Validation error" if status_code == 400 else "Unauthorized" if status_code == 401 else "Error"
+            if status_code == 400:
+                title = "Validation error"
+            elif status_code == 401:
+                title = "Unauthorized"
+            elif status_code == 403:
+                title = "Forbidden"
+            else:
+                title = "Error"
             detail = response.data
             if "WWW-Authenticate" in response:
                 extra_headers["WWW-Authenticate"] = response["WWW-Authenticate"]

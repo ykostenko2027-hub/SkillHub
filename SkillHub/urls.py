@@ -11,6 +11,7 @@ from learning.views import (
     auth_register,
     health_check,
     job_status,
+    manage_user_role,
 )
 
 urlpatterns = [
@@ -21,6 +22,7 @@ urlpatterns = [
     re_path(r"^auth/me/?$", auth_me, name="root-auth-me"),
     re_path(r"^auth/refresh/?$", auth_refresh, name="root-auth-refresh"),
     re_path(r"^auth/logout/?$", auth_logout, name="root-auth-logout"),
+    re_path(r"^users/(?P<user_id>[^/]+)/roles/(?P<role>[^/]+)/?$", manage_user_role, name="root-manage-user-role"),
     re_path(r"^jobs/(?P<job_id>[^/]+)/?$", job_status, name="root-job-status"),
     path("api/", include("learning.urls")),
     path("api/schema/", SpectacularAPIView.as_view(), name="schema"),

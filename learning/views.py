@@ -10,14 +10,13 @@ from rest_framework.response import Response
 
 from .background_jobs import job_status_store
 from .exceptions import InvalidCredentialsException, NotFoundException
-from .models import Category, Course, Enrollment
+from .models import Authority, Category, Course, Enrollment, UserRole
 from .pagination import CoursePagination
 from .serializers import (
     CategorySerializer,
     CourseCoverUploadSerializer,
     CourseDetailSerializer,
     CourseListSerializer,
-    CreateEnrollmentSerializer,
     CreateRegistrationResponseSerializer,
     CurrentUserDtoSerializer,
     EnrollmentSerializer,
@@ -28,7 +27,13 @@ from .serializers import (
     TokenResponseSerializer,
     UserDtoSerializer,
 )
-from .services import AuthService, CourseService, EnrollmentService
+from .services import (
+    AuthService,
+    CourseService,
+    CurrentActor,
+    EnrollmentService,
+    UserRoleService,
+)
 
 
 @extend_schema(responses={200: None})
@@ -53,9 +58,9 @@ class CourseViewSet(viewsets.ModelViewSet):
     ordering = ["created_at", "id"]
 
     def get_permissions(self):
-        if self.action == "create":
+        if self.action in ("create", "update", "partial_update", "destroy", "enrollments"):
             return [IsAuthenticated()]
-        if self.action == "enrollments" and self.request.method == "POST":
+        if self.action == "cover" and self.request.method in ("POST", "DELETE"):
             return [IsAuthenticated()]
         return [AllowAny()]
 
@@ -70,27 +75,51 @@ class CourseViewSet(viewsets.ModelViewSet):
             return CourseListSerializer
         return CourseDetailSerializer
 
-    def perform_destroy(self, instance):
-        CourseService.delete_course(instance)
+    def create(self, request, *args, **kwargs):
+        actor = CurrentActor.from_request(request)
+        actor.require(Authority.EVENTS_CREATE)
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        CourseService.create_course(serializer, actor)
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
+    def update(self, request, *args, **kwargs):
+        actor = CurrentActor.from_request(request)
+        actor.require(Authority.EVENTS_UPDATE_OWN, Authority.EVENTS_UPDATE_ANY)
+        partial = kwargs.pop("partial", False)
+        serializer = self.get_serializer(data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        instance = self.get_object()
+        CourseService.check_update_access(instance, actor)
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        return Response(serializer.data)
+
+    def destroy(self, request, *args, **kwargs):
+        actor = CurrentActor.from_request(request)
+        actor.require(Authority.EVENTS_DELETE_ANY)
+        instance = self.get_object()
+        CourseService.delete_course(instance, actor)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(
         methods=["POST"],
-        request=CreateEnrollmentSerializer,
-        responses={201: CreateRegistrationResponseSerializer, 400: None, 404: None, 409: None, 422: None},
+        request=None,
+        responses={201: CreateRegistrationResponseSerializer, 400: None, 401: None, 403: None, 404: None, 409: None, 422: None},
     )
     @extend_schema(
         methods=["GET"],
-        responses={200: EnrollmentSerializer(many=True), 404: None},
+        responses={200: EnrollmentSerializer(many=True), 401: None, 403: None, 404: None},
     )
     @action(detail=True, methods=["get", "post"])
     def enrollments(self, request, pk=None):
+        actor = CurrentActor.from_request(request)
         if request.method == "POST":
-            serializer = CreateEnrollmentSerializer(data=request.data)
-            serializer.is_valid(raise_exception=True)
             enrollment, job_id = EnrollmentService.register_student(
                 course_id=pk,
-                student_name=serializer.validated_data["student_name"],
-                student_email=serializer.validated_data["student_email"],
+                actor=actor,
             )
             return Response(
                 {
@@ -100,13 +129,13 @@ class CourseViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_201_CREATED,
             )
 
-        enrollments = EnrollmentService.get_course_enrollments(pk)
+        enrollments = EnrollmentService.get_course_enrollments(pk, actor)
         return Response(EnrollmentSerializer(enrollments, many=True).data)
 
     @extend_schema(
         methods=["POST"],
         request=CourseCoverUploadSerializer,
-        responses={200: CourseDetailSerializer, 400: None, 404: None},
+        responses={200: CourseDetailSerializer, 400: None, 401: None, 403: None, 404: None},
     )
     @extend_schema(
         methods=["GET"],
@@ -114,16 +143,18 @@ class CourseViewSet(viewsets.ModelViewSet):
     )
     @extend_schema(
         methods=["DELETE"],
-        responses={204: None, 404: None},
+        responses={204: None, 401: None, 403: None, 404: None},
     )
     @action(detail=True, methods=["get", "post", "delete"], url_path="cover")
     def cover(self, request, pk=None):
         if request.method == "POST":
+            actor = CurrentActor.from_request(request)
             cover_file = request.FILES.get("cover")
-            course = CourseService.upload_cover(pk, cover_file)
+            course = CourseService.upload_cover(pk, cover_file, actor)
             return Response(CourseDetailSerializer(course).data, status=status.HTTP_200_OK)
         if request.method == "DELETE":
-            CourseService.delete_cover(pk)
+            actor = CurrentActor.from_request(request)
+            CourseService.delete_cover(pk, actor)
             return Response(status=status.HTTP_204_NO_CONTENT)
         path, content_type = CourseService.get_cover(pk)
         return FileResponse(open(path, "rb"), content_type=content_type)
@@ -220,11 +251,15 @@ def auth_me(request):
     roles = token.get("role", [])
     if isinstance(roles, str):
         roles = [roles]
+    authorities = token.get("authority", [])
+    if isinstance(authorities, str):
+        authorities = [authorities]
     return Response(
         {
             "id": str(token.get("sub", "")),
             "email": str(token.get("email", "")),
             "roles": list(roles),
+            "authorities": list(authorities),
         },
         status=status.HTTP_200_OK,
     )
@@ -261,4 +296,36 @@ def auth_logout(request):
     except (ValueError, TypeError):
         raise InvalidCredentialsException("Invalid token subject.")
     AuthService.logout(user_id=user_id, raw_refresh_token=serializer.validated_data["refreshToken"])
+    return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@extend_schema(
+    request=None,
+    responses={204: None, 400: None, 401: None, 403: None, 404: None},
+)
+@api_view(["PUT", "DELETE"])
+@permission_classes([IsAuthenticated])
+def manage_user_role(request, user_id, role):
+    actor = CurrentActor.from_request(request)
+    actor.require(Authority.USERS_ROLES_MANAGE)
+    try:
+        parsed_user_id = uuid.UUID(str(user_id))
+    except (ValueError, TypeError):
+        raise NotFoundException("The user does not exist.")
+    if role != UserRole.ORGANIZER:
+        return Response(
+            {
+                "title": "Only Organizer membership can be managed through this API.",
+                "status": 400,
+                "detail": "Only Organizer membership can be managed through this API.",
+                "instance": request.path,
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+            content_type="application/problem+json",
+        )
+    UserRoleService.set_organizer(
+        user_id=parsed_user_id,
+        granted=(request.method == "PUT"),
+        actor=actor,
+    )
     return Response(status=status.HTTP_204_NO_CONTENT)
