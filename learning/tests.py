@@ -16,7 +16,8 @@ from .background_jobs import (
     confirmation_sender,
     job_status_store,
 )
-from .models import AppUser, Category, Course, Enrollment, UserRoleAssignment
+from .models import AppUser, Category, Course, Enrollment, RefreshToken, UserRoleAssignment
+from .services import AuthService
 from .storage import LocalCoverImageStorage
 
 
@@ -64,6 +65,9 @@ class ConfigurationTests(TestCase):
 class ErrorHandlingAndApiTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        AuthService.register("tester@example.com", "Password1", "Test", "User")
+        tokens = AuthService.login("tester@example.com", "Password1")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {tokens['accessToken']}")
         self.category = Category.objects.create(name="IT")
         self.course = Course.objects.create(
             title="Python",
@@ -261,6 +265,9 @@ class ErrorHandlingAndApiTests(TestCase):
 class BackgroundJobsTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        AuthService.register("bg@example.com", "Password1", "Bg", "User")
+        tokens = AuthService.login("bg@example.com", "Password1")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {tokens['accessToken']}")
         self.category = Category.objects.create(name="DevOps")
         self.course = Course.objects.create(
             title="Kubernetes",
@@ -470,8 +477,11 @@ class AuthRegistrationAndLoginTests(TestCase):
             format="json",
         )
         self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(ok_res.data["email"], "student14@example.com")
-        self.assertEqual(ok_res.data["roles"], ["Attendee"])
+        self.assertEqual(ok_res["Cache-Control"], "no-store")
+        self.assertIn("accessToken", ok_res.data)
+        self.assertIn("refreshToken", ok_res.data)
+        self.assertEqual(ok_res.data["expiresIn"], 900)
+        self.assertNotIn("email", ok_res.data)
 
         wrong_pw = self.client.post(
             "/auth/login",
@@ -541,3 +551,131 @@ class AuthRegistrationAndLoginTests(TestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         self.assertEqual(response.data["roles"], ["Attendee"])
+
+
+class JwtAndRefreshTokenTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.category = Category.objects.create(name="Security")
+        self.user_dto = AuthService.register("jwt@example.com", "DemoPassword15", "Олена", "Коваль")
+
+    def _login(self):
+        res = self.client.post(
+            "/auth/login",
+            {"email": "jwt@example.com", "password": "DemoPassword15"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        return res.data
+
+    def test_auth_me_requires_valid_bearer_token(self):
+        no_auth = self.client.get("/auth/me")
+        self.assertEqual(no_auth.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(no_auth["WWW-Authenticate"], "Bearer")
+
+        bad_auth = self.client.get("/auth/me", HTTP_AUTHORIZATION="Bearer not-a-token")
+        self.assertEqual(bad_auth.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        tokens = self._login()
+        ok = self.client.get("/auth/me", HTTP_AUTHORIZATION=f"Bearer {tokens['accessToken']}")
+        self.assertEqual(ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(ok.data["id"], self.user_dto["id"])
+        self.assertEqual(ok.data["email"], "jwt@example.com")
+        self.assertEqual(ok.data["roles"], ["Attendee"])
+
+    def test_protected_course_create_and_enrollment_require_jwt(self):
+        unauth_course = self.client.post(
+            "/api/courses/",
+            {"title": "JWT Course", "category": self.category.id, "price": "100.00"},
+            format="json",
+        )
+        self.assertEqual(unauth_course.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        tokens = self._login()
+        auth_header = f"Bearer {tokens['accessToken']}"
+        created = self.client.post(
+            "/api/courses/",
+            {"title": "JWT Course", "category": self.category.id, "price": "100.00"},
+            format="json",
+            HTTP_AUTHORIZATION=auth_header,
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+        course_id = created.data["id"]
+
+        public_get = self.client.get(f"/api/courses/{course_id}/")
+        self.assertEqual(public_get.status_code, status.HTTP_200_OK)
+
+        unauth_enroll = self.client.post(
+            f"/api/courses/{course_id}/enrollments/",
+            {"student_name": "Олена", "student_email": "jwt@example.com"},
+            format="json",
+        )
+        self.assertEqual(unauth_enroll.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_refresh_token_rotation_and_reuse_rejected(self):
+        pair1 = self._login()
+        self.assertEqual(RefreshToken.objects.count(), 1)
+        stored = RefreshToken.objects.first()
+        self.assertNotEqual(stored.token_hash, pair1["refreshToken"])
+        self.assertEqual(len(stored.token_hash), 64)
+
+        refresh_res = self.client.post(
+            "/auth/refresh",
+            {"refreshToken": pair1["refreshToken"]},
+            format="json",
+        )
+        self.assertEqual(refresh_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(refresh_res["Cache-Control"], "no-store")
+        pair2 = refresh_res.data
+        self.assertNotEqual(pair2["refreshToken"], pair1["refreshToken"])
+
+        reuse_res = self.client.post(
+            "/auth/refresh",
+            {"refreshToken": pair1["refreshToken"]},
+            format="json",
+        )
+        self.assertEqual(reuse_res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        me_res = self.client.get("/auth/me", HTTP_AUTHORIZATION=f"Bearer {pair2['accessToken']}")
+        self.assertEqual(me_res.status_code, status.HTTP_200_OK)
+
+    def test_logout_revokes_only_current_session_and_is_idempotent(self):
+        pair1 = self._login()
+        pair2 = self._login()
+
+        unauth_logout = self.client.post(
+            "/auth/logout",
+            {"refreshToken": pair1["refreshToken"]},
+            format="json",
+        )
+        self.assertEqual(unauth_logout.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        logout1 = self.client.post(
+            "/auth/logout",
+            {"refreshToken": pair1["refreshToken"]},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {pair1['accessToken']}",
+        )
+        self.assertEqual(logout1.status_code, status.HTTP_204_NO_CONTENT)
+
+        logout_again = self.client.post(
+            "/auth/logout",
+            {"refreshToken": pair1["refreshToken"]},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {pair1['accessToken']}",
+        )
+        self.assertEqual(logout_again.status_code, status.HTTP_204_NO_CONTENT)
+
+        revoked_refresh = self.client.post(
+            "/auth/refresh",
+            {"refreshToken": pair1["refreshToken"]},
+            format="json",
+        )
+        self.assertEqual(revoked_refresh.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        other_session_refresh = self.client.post(
+            "/auth/refresh",
+            {"refreshToken": pair2["refreshToken"]},
+            format="json",
+        )
+        self.assertEqual(other_session_refresh.status_code, status.HTTP_200_OK)

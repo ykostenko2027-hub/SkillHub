@@ -1,4 +1,11 @@
+import base64
+from datetime import timedelta
+import hashlib
+import secrets
 import bcrypt
+from django.utils import timezone
+from rest_framework_simplejwt.tokens import AccessToken
+from SkillHub.config import AppOptions
 from .background_jobs import (
     BackgroundJobStatus,
     background_task_queue,
@@ -8,11 +15,17 @@ from .background_jobs import (
 from .exceptions import (
     ConflictException,
     InvalidCredentialsException,
+    InvalidRefreshTokenException,
     NotFoundException,
     ValidationException,
 )
 from .models import UserRole
-from .repositories import CourseRepository, EnrollmentRepository, UserRepository
+from .repositories import (
+    CourseRepository,
+    EnrollmentRepository,
+    RefreshTokenRepository,
+    UserRepository,
+)
 from .storage import LocalCoverImageStorage
 
 BCRYPT_WORK_FACTOR = 12
@@ -116,7 +129,31 @@ class EnrollmentService:
             raise
 
 
+class JwtTokenService:
+    @staticmethod
+    def generate_access_token(user, roles=None):
+        if roles is None:
+            roles = list(dict.fromkeys(r.role for r in user.roles.all()))
+        token = AccessToken()
+        token["sub"] = str(user.id)
+        token["email"] = user.email
+        token["role"] = roles
+        token["nbf"] = token["iat"]
+        return str(token), AppOptions.JWT_EXPIRY_MINUTES * 60
+
+
 class AuthService:
+    @staticmethod
+    def _hash_refresh_token(raw_token):
+        return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _create_refresh_token_data():
+        raw_token = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+        token_hash = AuthService._hash_refresh_token(raw_token)
+        expires_at = timezone.now() + timedelta(days=30)
+        return raw_token, token_hash, expires_at
+
     @staticmethod
     def register(email, password, first_name, last_name, display_name=None):
         normalized_email = email.strip().lower()
@@ -148,8 +185,35 @@ class AuthService:
         if user is None or not password_matches:
             raise InvalidCredentialsException("Invalid email or password.")
 
-        roles = [r.role for r in user.roles.all()]
-        return AuthService.to_dto(user, roles=roles)
+        raw_refresh, token_hash, expires_at = AuthService._create_refresh_token_data()
+        access_token, expires_in = JwtTokenService.generate_access_token(user)
+        RefreshTokenRepository.create(token_hash=token_hash, user=user, expires_at=expires_at)
+        return {
+            "accessToken": access_token,
+            "refreshToken": raw_refresh,
+            "expiresIn": expires_in,
+        }
+
+    @staticmethod
+    def refresh(raw_refresh_token):
+        token_hash = AuthService._hash_refresh_token(raw_refresh_token)
+        stored = RefreshTokenRepository.get_by_hash(token_hash)
+        if stored is None or stored.is_revoked or stored.expires_at <= timezone.now():
+            raise InvalidRefreshTokenException("Invalid or expired refresh token.")
+
+        new_raw_refresh, new_hash, new_expires_at = AuthService._create_refresh_token_data()
+        access_token, expires_in = JwtTokenService.generate_access_token(stored.user)
+        RefreshTokenRepository.rotate(stored, new_hash, new_expires_at)
+        return {
+            "accessToken": access_token,
+            "refreshToken": new_raw_refresh,
+            "expiresIn": expires_in,
+        }
+
+    @staticmethod
+    def logout(user_id, raw_refresh_token):
+        token_hash = AuthService._hash_refresh_token(raw_refresh_token)
+        RefreshTokenRepository.revoke(token_hash=token_hash, user_id=user_id)
 
     @staticmethod
     def to_dto(user, roles=None):

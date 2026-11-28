@@ -111,6 +111,22 @@ class UserDtoSerializer(serializers.Serializer):
     roles = serializers.ListField(child=serializers.CharField())
 
 
+class TokenResponseSerializer(serializers.Serializer):
+    accessToken = serializers.CharField()
+    refreshToken = serializers.CharField()
+    expiresIn = serializers.IntegerField()
+
+
+class CurrentUserDtoSerializer(serializers.Serializer):
+    id = serializers.CharField()
+    email = serializers.EmailField()
+    roles = serializers.ListField(child=serializers.CharField())
+
+
+class RefreshTokenRequestSerializer(serializers.Serializer):
+    refreshToken = serializers.CharField(max_length=256, trim_whitespace=False)
+
+
 class CategorySerializer(serializers.ModelSerializer):
     class Meta:
         model = Category

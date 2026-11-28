@@ -90,3 +90,18 @@ class UserRoleAssignment(models.Model):
 
     def __str__(self):
         return f"{self.user.email}: {self.role}"
+
+
+class RefreshToken(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    token_hash = models.CharField(max_length=64, unique=True)
+    user = models.ForeignKey(AppUser, on_delete=models.CASCADE, related_name="refresh_tokens")
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    is_revoked = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = "RefreshTokens"
+
+    def __str__(self):
+        return f"{self.user.email} ({self.id})"

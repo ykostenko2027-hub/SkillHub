@@ -1,9 +1,11 @@
+from datetime import timedelta
 from pathlib import Path
 from dotenv import load_dotenv
-from .config import AppOptions
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
+
+from .config import AppOptions
 
 AppOptions.validate()
 
@@ -68,7 +70,20 @@ REST_FRAMEWORK = {
     "PAGE_SIZE": 10,
     "EXCEPTION_HANDLER": "learning.exceptions.rfc7807_exception_handler",
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
-    'rest_framework_simplejwt.authentication.JWTAuthentication',
+    "DEFAULT_AUTHENTICATION_CLASSES": (
+        "learning.authentication.AppUserJWTAuthentication",
+    ),
+}
+
+SIMPLE_JWT = {
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=AppOptions.JWT_EXPIRY_MINUTES),
+    "ALGORITHM": "HS256",
+    "SIGNING_KEY": AppOptions.JWT_SECRET,
+    "ISSUER": AppOptions.JWT_ISSUER,
+    "AUDIENCE": None,
+    "USER_ID_CLAIM": "sub",
+    "AUTH_HEADER_TYPES": ("Bearer",),
+    "LEEWAY": 0,
 }
 
 SPECTACULAR_SETTINGS = {

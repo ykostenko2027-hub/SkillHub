@@ -23,9 +23,14 @@ class InvalidCredentialsException(Exception):
     pass
 
 
+class InvalidRefreshTokenException(Exception):
+    pass
+
+
 def rfc7807_exception_handler(exc, context):
     request = context.get("request")
     path = request.path if request else ""
+    extra_headers = {}
 
     if isinstance(exc, (NotFoundException, Http404)):
         status_code = 404
@@ -47,12 +52,18 @@ def rfc7807_exception_handler(exc, context):
         status_code = 401
         title = "Invalid credentials"
         detail = str(exc) or "Invalid email or password."
+    elif isinstance(exc, InvalidRefreshTokenException):
+        status_code = 401
+        title = "Invalid refresh token"
+        detail = str(exc) or "Invalid or expired refresh token."
     else:
         response = exception_handler(exc, context)
         if response is not None:
             status_code = response.status_code
-            title = "Validation error" if status_code == 400 else "Error"
+            title = "Validation error" if status_code == 400 else "Unauthorized" if status_code == 401 else "Error"
             detail = response.data
+            if "WWW-Authenticate" in response:
+                extra_headers["WWW-Authenticate"] = response["WWW-Authenticate"]
         else:
             status_code = 500
             title = "An unexpected error occurred"
@@ -67,4 +78,5 @@ def rfc7807_exception_handler(exc, context):
         },
         status=status_code,
         content_type="application/problem+json",
+        headers=extra_headers,
     )

@@ -1,7 +1,7 @@
 from django.db import IntegrityError, transaction
 from django.db.models import Count
-from .exceptions import ConflictException
-from .models import AppUser, Course, Enrollment, UserRoleAssignment
+from .exceptions import ConflictException, InvalidRefreshTokenException
+from .models import AppUser, Course, Enrollment, RefreshToken, UserRoleAssignment
 
 
 class CourseRepository:
@@ -82,3 +82,45 @@ class UserRepository:
                 return user
         except IntegrityError:
             raise ConflictException("An account with this email already exists.")
+
+
+class RefreshTokenRepository:
+    @staticmethod
+    def create(token_hash, user, expires_at):
+        return RefreshToken.objects.create(
+            token_hash=token_hash,
+            user=user,
+            expires_at=expires_at,
+        )
+
+    @staticmethod
+    def get_by_hash(token_hash):
+        return (
+            RefreshToken.objects.select_related("user")
+            .prefetch_related("user__roles")
+            .filter(token_hash=token_hash)
+            .first()
+        )
+
+    @staticmethod
+    def rotate(old_token, new_token_hash, new_expires_at):
+        with transaction.atomic():
+            updated = RefreshToken.objects.filter(
+                id=old_token.id,
+                is_revoked=False,
+            ).update(is_revoked=True)
+            if updated == 0:
+                raise InvalidRefreshTokenException("Invalid or expired refresh token.")
+            return RefreshToken.objects.create(
+                token_hash=new_token_hash,
+                user=old_token.user,
+                expires_at=new_expires_at,
+            )
+
+    @staticmethod
+    def revoke(token_hash, user_id):
+        RefreshToken.objects.filter(
+            token_hash=token_hash,
+            user_id=user_id,
+            is_revoked=False,
+        ).update(is_revoked=True)

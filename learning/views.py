@@ -4,11 +4,12 @@ from django.http import FileResponse
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import extend_schema
 from rest_framework import filters, status, viewsets
-from rest_framework.decorators import action, api_view
+from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from .background_jobs import job_status_store
-from .exceptions import NotFoundException
+from .exceptions import InvalidCredentialsException, NotFoundException
 from .models import Category, Course, Enrollment
 from .pagination import CoursePagination
 from .serializers import (
@@ -18,10 +19,13 @@ from .serializers import (
     CourseListSerializer,
     CreateEnrollmentSerializer,
     CreateRegistrationResponseSerializer,
+    CurrentUserDtoSerializer,
     EnrollmentSerializer,
     JobStatusSerializer,
     LoginSerializer,
+    RefreshTokenRequestSerializer,
     RegisterSerializer,
+    TokenResponseSerializer,
     UserDtoSerializer,
 )
 from .services import AuthService, CourseService, EnrollmentService
@@ -29,6 +33,7 @@ from .services import AuthService, CourseService, EnrollmentService
 
 @extend_schema(responses={200: None})
 @api_view(["GET"])
+@permission_classes([AllowAny])
 def health_check(request):
     return Response({"status": "ok"})
 
@@ -36,6 +41,7 @@ def health_check(request):
 class CategoryViewSet(viewsets.ModelViewSet):
     queryset = Category.objects.all()
     serializer_class = CategorySerializer
+    permission_classes = [AllowAny]
 
 
 class CourseViewSet(viewsets.ModelViewSet):
@@ -45,6 +51,13 @@ class CourseViewSet(viewsets.ModelViewSet):
     search_fields = ["title", "description"]
     ordering_fields = ["created_at", "title", "price"]
     ordering = ["created_at", "id"]
+
+    def get_permissions(self):
+        if self.action == "create":
+            return [IsAuthenticated()]
+        if self.action == "enrollments" and self.request.method == "POST":
+            return [IsAuthenticated()]
+        return [AllowAny()]
 
     def get_queryset(self):
         return CourseService.get_courses()
@@ -142,6 +155,7 @@ class CourseViewSet(viewsets.ModelViewSet):
 
 @extend_schema(responses={200: JobStatusSerializer, 404: None})
 @api_view(["GET"])
+@permission_classes([AllowAny])
 def job_status(request, job_id):
     try:
         parsed_id = uuid.UUID(str(job_id))
@@ -163,6 +177,7 @@ def job_status(request, job_id):
     responses={201: UserDtoSerializer, 400: None, 409: None},
 )
 @api_view(["POST"])
+@permission_classes([AllowAny])
 def auth_register(request):
     serializer = RegisterSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
@@ -178,14 +193,72 @@ def auth_register(request):
 
 @extend_schema(
     request=LoginSerializer,
-    responses={200: UserDtoSerializer, 400: None, 401: None},
+    responses={200: TokenResponseSerializer, 400: None, 401: None},
 )
 @api_view(["POST"])
+@permission_classes([AllowAny])
 def auth_login(request):
     serializer = LoginSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
-    user_dto = AuthService.login(
+    token_data = AuthService.login(
         email=serializer.validated_data["email"],
         password=serializer.validated_data["password"],
     )
-    return Response(user_dto, status=status.HTTP_200_OK)
+    response = Response(token_data, status=status.HTTP_200_OK)
+    response["Cache-Control"] = "no-store"
+    response["Pragma"] = "no-cache"
+    return response
+
+
+@extend_schema(
+    responses={200: CurrentUserDtoSerializer, 401: None},
+)
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def auth_me(request):
+    token = request.auth
+    roles = token.get("role", [])
+    if isinstance(roles, str):
+        roles = [roles]
+    return Response(
+        {
+            "id": str(token.get("sub", "")),
+            "email": str(token.get("email", "")),
+            "roles": list(roles),
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@extend_schema(
+    request=RefreshTokenRequestSerializer,
+    responses={200: TokenResponseSerializer, 400: None, 401: None},
+)
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def auth_refresh(request):
+    serializer = RefreshTokenRequestSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    token_data = AuthService.refresh(serializer.validated_data["refreshToken"])
+    response = Response(token_data, status=status.HTTP_200_OK)
+    response["Cache-Control"] = "no-store"
+    response["Pragma"] = "no-cache"
+    return response
+
+
+@extend_schema(
+    request=RefreshTokenRequestSerializer,
+    responses={204: None, 400: None, 401: None},
+)
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def auth_logout(request):
+    serializer = RefreshTokenRequestSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    raw_sub = request.auth.get("sub") if request.auth else None
+    try:
+        user_id = uuid.UUID(str(raw_sub))
+    except (ValueError, TypeError):
+        raise InvalidCredentialsException("Invalid token subject.")
+    AuthService.logout(user_id=user_id, raw_refresh_token=serializer.validated_data["refreshToken"])
+    return Response(status=status.HTTP_204_NO_CONTENT)
