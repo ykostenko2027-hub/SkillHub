@@ -884,3 +884,98 @@ class PermissionsAndOwnershipTests(TestCase):
         )
         self.assertEqual(admin_list.status_code, status.HTTP_200_OK)
         self.assertEqual(len(admin_list.data), 2)
+
+
+class InjectionProtectionTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.category = Category.objects.create(name="AppSec")
+        self.other_category = Category.objects.create(name="Other")
+
+    def test_unsafe_sql_demonstrates_predicate_bypass_only_in_test_db(self):
+        from django.db import connection
+        Course.objects.create(title="First meetup", category=self.category)
+        Course.objects.create(title="Second meetup", category=self.other_category)
+        payload = "' OR '1'='1"
+
+        with connection.cursor() as cursor:
+            cursor.execute(f"SELECT id FROM learning_course WHERE title = '{payload}'")
+            unsafe_rows = cursor.fetchall()
+
+        safe_rows = list(Course.objects.filter(title=payload))
+        self.assertEqual(len(unsafe_rows), 2)
+        self.assertEqual(len(safe_rows), 0)
+
+    def test_parameterized_sql_and_search_treat_payload_as_plain_text(self):
+        from django.db import connection
+        payload = "' OR '1'='1"
+        matching = Course.objects.create(title=payload, category=self.category)
+        Course.objects.create(title="Unrelated meetup", category=self.other_category)
+        Course.objects.create(title="O'Reilly Workshop", category=self.other_category)
+
+        orm_rows = list(Course.objects.filter(title=payload))
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM learning_course WHERE title = %s", [payload])
+            param_rows = cursor.fetchall()
+
+        self.assertEqual(len(orm_rows), 1)
+        self.assertEqual(orm_rows[0].id, matching.id)
+        self.assertEqual(len(param_rows), 1)
+        self.assertEqual(param_rows[0][0], matching.id)
+
+        api_res = self.client.get("/api/courses/", {"search": payload})
+        self.assertEqual(api_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(api_res.data["total_count"], 1)
+        self.assertEqual(api_res.data["items"][0]["id"], matching.id)
+
+        apostrophe_res = self.client.get("/api/courses/", {"search": "O'Reilly"})
+        self.assertEqual(apostrophe_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(apostrophe_res.data["total_count"], 1)
+
+    def test_xss_card_encodes_only_in_safe_mode_and_db_stores_raw_text(self):
+        from xss_demo import render_card_html
+        raw_desc = "<script>alert('XSS')</script> C# & .NET: 2 < 3"
+        course = Course.objects.create(
+            title="Security workshop",
+            description=raw_desc,
+            category=self.category,
+        )
+
+        json_res = self.client.get(f"/api/courses/{course.id}/")
+        self.assertEqual(json_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(json_res.data["description"], raw_desc)
+
+        unsafe_html = render_card_html(course.title, course.description, encode=False)
+        safe_html = render_card_html(course.title, course.description, encode=True)
+        self.assertIn("<script>alert('XSS')</script>", unsafe_html)
+        self.assertNotIn("<script>alert('XSS')</script>", safe_html)
+        self.assertIn("&lt;script&gt;", safe_html)
+        self.assertIn("&amp;", safe_html)
+
+
+class CsrfDemoTests(TestCase):
+    def test_csrf_token_validation_and_counter(self):
+        from csrf_demo import (
+            DemoRegistrations,
+            build_csrf_token,
+            sign_value,
+            validate_csrf_token,
+            verify_signed_value,
+        )
+        cookie_secret = "demo-cookie-secret"
+        user_id = str(uuid.uuid4())
+        signed = sign_value(user_id)
+        self.assertEqual(verify_signed_value(signed), user_id)
+        self.assertIsNone(verify_signed_value(signed + "tampered"))
+
+        anon_token = build_csrf_token(cookie_secret, "anonymous")
+        user_token = build_csrf_token(cookie_secret, user_id)
+        self.assertTrue(validate_csrf_token(cookie_secret, user_id, user_token))
+        self.assertFalse(validate_csrf_token(cookie_secret, user_id, anon_token))
+        self.assertFalse(validate_csrf_token(cookie_secret, user_id, None))
+        self.assertFalse(validate_csrf_token(None, user_id, user_token))
+
+        reg = DemoRegistrations()
+        self.assertEqual(reg.count(user_id), 0)
+        self.assertEqual(reg.register(user_id), 1)
+        self.assertEqual(reg.count(user_id), 1)
