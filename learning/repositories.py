@@ -80,11 +80,20 @@ class UserRepository:
         )
 
     @staticmethod
-    def create_user(email, first_name, last_name, display_name, password_hash, role):
+    def get_by_google_id(google_id):
+        return (
+            AppUser.objects.prefetch_related("roles")
+            .filter(google_id=google_id)
+            .first()
+        )
+
+    @staticmethod
+    def create_user(email, first_name, last_name, display_name, password_hash, role, google_id=None):
         try:
             with transaction.atomic():
                 user = AppUser.objects.create(
                     email=email,
+                    google_id=google_id,
                     first_name=first_name,
                     last_name=last_name,
                     display_name=display_name,

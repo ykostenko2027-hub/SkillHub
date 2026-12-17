@@ -266,6 +266,17 @@ class AuthService:
         return AuthService.to_dto(user, roles=[UserRole.ATTENDEE])
 
     @staticmethod
+    def issue_tokens(user):
+        raw_refresh, token_hash, expires_at = AuthService._create_refresh_token_data()
+        access_token, expires_in = JwtTokenService.generate_access_token(user)
+        RefreshTokenRepository.create(token_hash=token_hash, user=user, expires_at=expires_at)
+        return {
+            "accessToken": access_token,
+            "refreshToken": raw_refresh,
+            "expiresIn": expires_in,
+        }
+
+    @staticmethod
     def login(email, password):
         normalized_email = email.strip().lower()
         user = UserRepository.get_by_email(normalized_email)
@@ -275,14 +286,36 @@ class AuthService:
         if user is None or not password_matches:
             raise InvalidCredentialsException("Invalid email or password.")
 
-        raw_refresh, token_hash, expires_at = AuthService._create_refresh_token_data()
-        access_token, expires_in = JwtTokenService.generate_access_token(user)
-        RefreshTokenRepository.create(token_hash=token_hash, user=user, expires_at=expires_at)
-        return {
-            "accessToken": access_token,
-            "refreshToken": raw_refresh,
-            "expiresIn": expires_in,
-        }
+        return AuthService.issue_tokens(user)
+
+    @staticmethod
+    def google_login(google_id, email, first_name, last_name):
+        user = UserRepository.get_by_google_id(google_id)
+        if user is None:
+            normalized_email = email.strip().lower()
+            if UserRepository.get_by_email(normalized_email) is not None:
+                raise ConflictException(
+                    "An account with this email already exists. Sign in using its original method. "
+                    "Automatic Google account linking is not supported."
+                )
+            random_password = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+            password_hash = bcrypt.hashpw(
+                random_password.encode("utf-8"),
+                bcrypt.gensalt(rounds=BCRYPT_WORK_FACTOR),
+            ).decode("utf-8")
+            safe_first = (first_name or "")[:100]
+            safe_last = (last_name or "")[:100]
+            user = UserRepository.create_user(
+                email=normalized_email,
+                first_name=safe_first,
+                last_name=safe_last,
+                display_name=None,
+                password_hash=password_hash,
+                role=UserRole.ATTENDEE,
+                google_id=google_id,
+            )
+            user = UserRepository.get_by_google_id(google_id)
+        return AuthService.issue_tokens(user)
 
     @staticmethod
     def refresh(raw_refresh_token):

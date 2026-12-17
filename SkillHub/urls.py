@@ -4,6 +4,8 @@ from django.urls import include, path, re_path
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from learning.views import (
+    auth_google_callback,
+    auth_google_login,
     auth_login,
     auth_logout,
     auth_me,
@@ -19,6 +21,8 @@ urlpatterns = [
     path("health/", health_check, name="health-check"),
     re_path(r"^auth/register/?$", auth_register, name="root-auth-register"),
     re_path(r"^auth/login/?$", auth_login, name="root-auth-login"),
+    re_path(r"^auth/google/login/?$", auth_google_login, name="root-auth-google-login"),
+    re_path(r"^auth/google/callback/?$", auth_google_callback, name="root-auth-google-callback"),
     re_path(r"^auth/me/?$", auth_me, name="root-auth-me"),
     re_path(r"^auth/refresh/?$", auth_refresh, name="root-auth-refresh"),
     re_path(r"^auth/logout/?$", auth_logout, name="root-auth-logout"),

@@ -3,6 +3,8 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     CategoryViewSet,
     CourseViewSet,
+    auth_google_callback,
+    auth_google_login,
     auth_login,
     auth_logout,
     auth_me,
@@ -19,6 +21,8 @@ router.register(r"courses", CourseViewSet, basename="course")
 urlpatterns = [
     re_path(r"^auth/register/?$", auth_register, name="api-auth-register"),
     re_path(r"^auth/login/?$", auth_login, name="api-auth-login"),
+    re_path(r"^auth/google/login/?$", auth_google_login, name="api-auth-google-login"),
+    re_path(r"^auth/google/callback/?$", auth_google_callback, name="api-auth-google-callback"),
     re_path(r"^auth/me/?$", auth_me, name="api-auth-me"),
     re_path(r"^auth/refresh/?$", auth_refresh, name="api-auth-refresh"),
     re_path(r"^auth/logout/?$", auth_logout, name="api-auth-logout"),

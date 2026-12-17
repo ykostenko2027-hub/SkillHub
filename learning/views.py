@@ -1,15 +1,23 @@
 import uuid
 from django.db import connection, reset_queries
-from django.http import FileResponse
+from django.http import FileResponse, HttpResponse
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import extend_schema
 from rest_framework import filters, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from SkillHub.config import AppOptions
 
 from .background_jobs import job_status_store
 from .exceptions import InvalidCredentialsException, NotFoundException
+from .google_oauth import (
+    CORRELATION_COOKIE_NAME,
+    CORRELATION_MAX_AGE_SECONDS,
+    GoogleOAuthError,
+    complete_google_callback,
+    start_google_login,
+)
 from .models import Authority, Category, Course, Enrollment, UserRole
 from .pagination import CoursePagination
 from .serializers import (
@@ -329,3 +337,86 @@ def manage_user_role(request, user_id, role):
         actor=actor,
     )
     return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+def _google_disabled_response(request):
+    res = Response(
+        {
+            "title": "Google sign-in is disabled",
+            "status": 503,
+            "detail": "Google sign-in is disabled.",
+            "instance": request.path,
+        },
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content_type="application/problem+json",
+    )
+    res["Cache-Control"] = "no-store"
+    return res
+
+
+@extend_schema(
+    responses={302: None, 503: None},
+)
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def auth_google_login(request):
+    if not AppOptions.GOOGLE_ENABLED:
+        return _google_disabled_response(request)
+    auth_url, signed_cookie = start_google_login(request)
+    response = HttpResponse(status=302)
+    response["Location"] = auth_url
+    response["Cache-Control"] = "no-store"
+    response.set_cookie(
+        CORRELATION_COOKIE_NAME,
+        signed_cookie,
+        max_age=CORRELATION_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="Lax",
+        secure=request.is_secure(),
+        path="/",
+    )
+    return response
+
+
+@extend_schema(
+    responses={200: TokenResponseSerializer, 400: None, 409: None, 503: None},
+)
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def auth_google_callback(request):
+    if not AppOptions.GOOGLE_ENABLED:
+        return _google_disabled_response(request)
+    try:
+        profile = complete_google_callback(request)
+    except GoogleOAuthError:
+        err_res = Response(
+            {
+                "title": "Google sign-in failed",
+                "status": 400,
+                "detail": (
+                    "Restart Google sign-in in the same browser. Permission may have been denied, "
+                    "the request expired, or Google is unavailable."
+                ),
+                "instance": request.path,
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+            content_type="application/problem+json",
+        )
+        err_res["Cache-Control"] = "no-store"
+        err_res["Pragma"] = "no-cache"
+        err_res["Referrer-Policy"] = "no-referrer"
+        err_res.delete_cookie(CORRELATION_COOKIE_NAME, path="/")
+        return err_res
+
+    tokens = AuthService.google_login(
+        google_id=profile["google_id"],
+        email=profile["email"],
+        first_name=profile["first_name"],
+        last_name=profile["last_name"],
+    )
+    response = Response(tokens, status=status.HTTP_200_OK)
+    response["Cache-Control"] = "no-store"
+    response["Pragma"] = "no-cache"
+    response["Referrer-Policy"] = "no-referrer"
+    response.delete_cookie(CORRELATION_COOKIE_NAME, path="/")
+    return response

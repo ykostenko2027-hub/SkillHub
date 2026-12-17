@@ -979,3 +979,211 @@ class CsrfDemoTests(TestCase):
         self.assertEqual(reg.count(user_id), 0)
         self.assertEqual(reg.register(user_id), 1)
         self.assertEqual(reg.count(user_id), 1)
+
+
+class CorsHttpsAndSecurityHeadersTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+    def test_cors_allows_configured_origin_and_blocks_other_origin(self):
+        orig_origins = AppOptions.CORS_ALLOWED_ORIGINS
+        try:
+            AppOptions.CORS_ALLOWED_ORIGINS = ["http://localhost:3000"]
+
+            allowed = self.client.get("/api/courses/", HTTP_ORIGIN="http://localhost:3000")
+            self.assertEqual(allowed.status_code, status.HTTP_200_OK)
+            self.assertEqual(allowed["Access-Control-Allow-Origin"], "http://localhost:3000")
+
+            disallowed = self.client.get("/api/courses/", HTTP_ORIGIN="http://localhost:3001")
+            self.assertEqual(disallowed.status_code, status.HTTP_200_OK)
+            self.assertNotIn("Access-Control-Allow-Origin", disallowed)
+        finally:
+            AppOptions.CORS_ALLOWED_ORIGINS = orig_origins
+
+    def test_cors_preflight_options_with_and_without_allowed_origin(self):
+        orig_origins = AppOptions.CORS_ALLOWED_ORIGINS
+        try:
+            AppOptions.CORS_ALLOWED_ORIGINS = ["http://localhost:3000"]
+
+            preflight_ok = self.client.options(
+                "/api/courses/",
+                HTTP_ORIGIN="http://localhost:3000",
+                HTTP_ACCESS_CONTROL_REQUEST_METHOD="GET",
+                HTTP_ACCESS_CONTROL_REQUEST_HEADERS="x-demo",
+            )
+            self.assertEqual(preflight_ok.status_code, status.HTTP_204_NO_CONTENT)
+            self.assertEqual(preflight_ok["Access-Control-Allow-Origin"], "http://localhost:3000")
+            self.assertIn("GET", preflight_ok["Access-Control-Allow-Methods"])
+            self.assertIn("x-demo", preflight_ok["Access-Control-Allow-Headers"].lower())
+
+            preflight_blocked = self.client.options(
+                "/api/courses/",
+                HTTP_ORIGIN="http://localhost:3001",
+                HTTP_ACCESS_CONTROL_REQUEST_METHOD="GET",
+                HTTP_ACCESS_CONTROL_REQUEST_HEADERS="x-demo",
+            )
+            self.assertEqual(preflight_blocked.status_code, status.HTTP_204_NO_CONTENT)
+            self.assertNotIn("Access-Control-Allow-Origin", preflight_blocked)
+        finally:
+            AppOptions.CORS_ALLOWED_ORIGINS = orig_origins
+
+    def test_security_headers_present_on_200_and_404(self):
+        ok_res = self.client.get("/health/")
+        self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(ok_res["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(ok_res["X-Frame-Options"], "DENY")
+        self.assertEqual(ok_res["Referrer-Policy"], "strict-origin-when-cross-origin")
+
+        missing_res = self.client.get("/missing/")
+        self.assertEqual(missing_res.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(missing_res["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(missing_res["X-Frame-Options"], "DENY")
+        self.assertEqual(missing_res["Referrer-Policy"], "strict-origin-when-cross-origin")
+
+    def test_https_redirect_307_and_hsts_behavior(self):
+        orig_enforce = AppOptions.ENFORCE_HTTPS
+        orig_port = AppOptions.HTTPS_PORT
+        orig_env = AppOptions.ENVIRONMENT
+        try:
+            AppOptions.ENFORCE_HTTPS = True
+            AppOptions.HTTPS_PORT = 7195
+
+            redirect_res = self.client.get("/health/?probe=1", HTTP_HOST="localhost:5230")
+            self.assertEqual(redirect_res.status_code, 307)
+            self.assertEqual(redirect_res["Location"], "https://localhost:7195/health/?probe=1")
+            self.assertEqual(redirect_res["X-Content-Type-Options"], "nosniff")
+
+            dev_https = self.client.get("/health/", secure=True, HTTP_HOST="localhost:7195")
+            self.assertEqual(dev_https.status_code, status.HTTP_200_OK)
+            self.assertNotIn("Strict-Transport-Security", dev_https)
+
+            AppOptions.ENVIRONMENT = "production"
+            prod_localhost = self.client.get("/health/", secure=True, HTTP_HOST="localhost")
+            self.assertNotIn("Strict-Transport-Security", prod_localhost)
+
+            prod_domain = self.client.get("/health/", secure=True, HTTP_HOST="skillhub.example.com")
+            self.assertEqual(prod_domain.status_code, status.HTTP_200_OK)
+            self.assertEqual(prod_domain["Strict-Transport-Security"], "max-age=2592000")
+        finally:
+            AppOptions.ENFORCE_HTTPS = orig_enforce
+            AppOptions.HTTPS_PORT = orig_port
+            AppOptions.ENVIRONMENT = orig_env
+
+
+class GoogleOAuthTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.orig_enabled = AppOptions.GOOGLE_ENABLED
+        self.orig_cid = AppOptions.GOOGLE_CLIENT_ID
+        self.orig_csec = AppOptions.GOOGLE_CLIENT_SECRET
+        AppOptions.GOOGLE_ENABLED = True
+        AppOptions.GOOGLE_CLIENT_ID = "test-client-id.apps.googleusercontent.com"
+        AppOptions.GOOGLE_CLIENT_SECRET = "test-client-secret"
+
+    def tearDown(self):
+        AppOptions.GOOGLE_ENABLED = self.orig_enabled
+        AppOptions.GOOGLE_CLIENT_ID = self.orig_cid
+        AppOptions.GOOGLE_CLIENT_SECRET = self.orig_csec
+
+    def test_google_config_validation_and_disabled_503(self):
+        AppOptions.GOOGLE_CLIENT_SECRET = ""
+        with self.assertRaises(ImproperlyConfigured):
+            AppOptions.validate()
+        AppOptions.GOOGLE_CLIENT_SECRET = "test-client-secret"
+
+        AppOptions.GOOGLE_ENABLED = False
+        res = self.client.get("/auth/google/login")
+        self.assertEqual(res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(res.data["title"], "Google sign-in is disabled")
+
+    def test_google_login_flow_creates_user_preserves_hash_and_roles_on_repeat(self):
+        from unittest.mock import patch
+        import urllib.parse
+
+        login_res = self.client.get("/auth/google/login")
+        self.assertEqual(login_res.status_code, 302)
+        parsed = urllib.parse.urlparse(login_res["Location"])
+        qs = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(qs["code_challenge_method"][0], "S256")
+        self.assertIn("code_challenge", qs)
+        state = qs["state"][0]
+
+        mock_profile = {
+            "sub": "google-sub-1001",
+            "email": "Olena.Google@Example.com",
+            "email_verified": True,
+            "given_name": "Олена",
+            "family_name": "Коваль",
+        }
+        with patch("learning.google_oauth.exchange_code_and_fetch_profile", return_value=mock_profile):
+            cb_res = self.client.get("/auth/google/callback", {"code": "auth-code-1", "state": state})
+
+        self.assertEqual(cb_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(cb_res["Referrer-Policy"], "no-referrer")
+        self.assertIn("accessToken", cb_res.data)
+        self.assertIn("refreshToken", cb_res.data)
+
+        user = AppUser.objects.get(google_id="google-sub-1001")
+        self.assertEqual(user.email, "olena.google@example.com")
+        self.assertTrue(user.password_hash.startswith("$2b$12$"))
+        first_hash = user.password_hash
+
+        me_res = self.client.get("/auth/me", HTTP_AUTHORIZATION=f"Bearer {cb_res.data['accessToken']}")
+        self.assertEqual(me_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(me_res.data["id"], str(user.id))
+        self.assertEqual(me_res.data["roles"], ["Attendee"])
+
+        UserRepository.grant_role(user.id, UserRole.ORGANIZER)
+
+        login_res2 = self.client.get("/auth/google/login")
+        state2 = urllib.parse.parse_qs(urllib.parse.urlparse(login_res2["Location"]).query)["state"][0]
+        with patch("learning.google_oauth.exchange_code_and_fetch_profile", return_value=mock_profile):
+            cb_res2 = self.client.get("/auth/google/callback", {"code": "auth-code-2", "state": state2})
+
+        self.assertEqual(cb_res2.status_code, status.HTTP_200_OK)
+        user.refresh_from_db()
+        self.assertEqual(user.password_hash, first_hash)
+        self.assertEqual(AppUser.objects.filter(google_id="google-sub-1001").count(), 1)
+
+        me_res2 = self.client.get("/auth/me", HTTP_AUTHORIZATION=f"Bearer {cb_res2.data['accessToken']}")
+        self.assertIn("Organizer", me_res2.data["roles"])
+
+    def test_google_callback_rejects_invalid_state_replay_and_email_conflict(self):
+        from unittest.mock import patch
+        import urllib.parse
+
+        no_state = self.client.get("/auth/google/callback")
+        self.assertEqual(no_state.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(no_state.data["title"], "Google sign-in failed")
+
+        login_res = self.client.get("/auth/google/login")
+        state = urllib.parse.parse_qs(urllib.parse.urlparse(login_res["Location"]).query)["state"][0]
+
+        tampered = self.client.get("/auth/google/callback", {"code": "c1", "state": state + "x"})
+        self.assertEqual(tampered.status_code, status.HTTP_400_BAD_REQUEST)
+
+        unverified_profile = {
+            "sub": "google-sub-unverified",
+            "email": "unverified@example.com",
+            "email_verified": False,
+        }
+        login_res_u = self.client.get("/auth/google/login")
+        state_u = urllib.parse.parse_qs(urllib.parse.urlparse(login_res_u["Location"]).query)["state"][0]
+        with patch("learning.google_oauth.exchange_code_and_fetch_profile", return_value=unverified_profile):
+            unverified_res = self.client.get("/auth/google/callback", {"code": "c2", "state": state_u})
+        self.assertEqual(unverified_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        AuthService.register("existing@example.com", "Password1", "Local", "User")
+        conflict_profile = {
+            "sub": "google-sub-conflict",
+            "email": "existing@example.com",
+            "email_verified": True,
+            "given_name": "Local",
+            "family_name": "User",
+        }
+        login_res_c = self.client.get("/auth/google/login")
+        state_c = urllib.parse.parse_qs(urllib.parse.urlparse(login_res_c["Location"]).query)["state"][0]
+        with patch("learning.google_oauth.exchange_code_and_fetch_profile", return_value=conflict_profile):
+            conflict_res = self.client.get("/auth/google/callback", {"code": "c3", "state": state_c})
+        self.assertEqual(conflict_res.status_code, status.HTTP_409_CONFLICT)
+        self.assertIsNone(AppUser.objects.get(email="existing@example.com").google_id)
