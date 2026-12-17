@@ -10,4 +10,10 @@ uploads/
 media/
 
 .env
-.env.local
+.env.*
+!.env.example
+**/secrets.json
+**/appsettings.Local.json
+*.pfx
+*.p12
+*.key

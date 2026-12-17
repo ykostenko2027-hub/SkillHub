@@ -1,5 +1,29 @@
+import unicodedata
 from rest_framework import serializers
 from .models import Category, Course, Enrollment
+
+
+def has_unsupported_control_characters(value: str, allow_line_breaks: bool = False) -> bool:
+    for ch in value:
+        if allow_line_breaks and ch in ("\r", "\n"):
+            continue
+        if ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cc":
+            return True
+    return False
+
+
+def validate_no_control_characters(value, allow_line_breaks: bool = False):
+    if isinstance(value, str) and has_unsupported_control_characters(value, allow_line_breaks=allow_line_breaks):
+        raise serializers.ValidationError("This field contains unsupported control characters.")
+    return value
+
+
+def validate_no_control_chars_single_line(value):
+    return validate_no_control_characters(value, allow_line_breaks=False)
+
+
+def validate_no_control_chars_multiline(value):
+    return validate_no_control_characters(value, allow_line_breaks=True)
 
 
 def validate_ascii_password(value):
@@ -21,7 +45,7 @@ def validate_ascii_password(value):
 
 
 class RegisterSerializer(serializers.Serializer):
-    email = serializers.EmailField(max_length=320)
+    email = serializers.EmailField(max_length=320, validators=[validate_no_control_chars_single_line])
     password = serializers.CharField(
         min_length=8,
         max_length=72,
@@ -48,6 +72,7 @@ class RegisterSerializer(serializers.Serializer):
     )
 
     def validate_email(self, value):
+        validate_no_control_chars_single_line(value)
         normalized = value.strip().lower()
         if not normalized or len(normalized) > 320:
             raise serializers.ValidationError("Email is invalid.")
@@ -57,14 +82,20 @@ class RegisterSerializer(serializers.Serializer):
         raw_first = attrs.get("firstName") if "firstName" in attrs else attrs.get("first_name")
         if raw_first is None or not str(raw_first).strip():
             raise serializers.ValidationError({"firstName": ["First name is required."]})
-        first_name = str(raw_first).strip()
+        raw_first_str = str(raw_first)
+        if has_unsupported_control_characters(raw_first_str, allow_line_breaks=False):
+            raise serializers.ValidationError({"firstName": ["The firstName field contains unsupported control characters."]})
+        first_name = raw_first_str.strip()
         if len(first_name) > 100:
             raise serializers.ValidationError({"firstName": ["First name must not exceed 100 characters."]})
 
         raw_last = attrs.get("lastName") if "lastName" in attrs else attrs.get("last_name")
         if raw_last is None or not str(raw_last).strip():
             raise serializers.ValidationError({"lastName": ["Last name is required."]})
-        last_name = str(raw_last).strip()
+        raw_last_str = str(raw_last)
+        if has_unsupported_control_characters(raw_last_str, allow_line_breaks=False):
+            raise serializers.ValidationError({"lastName": ["The lastName field contains unsupported control characters."]})
+        last_name = raw_last_str.strip()
         if len(last_name) > 100:
             raise serializers.ValidationError({"lastName": ["Last name must not exceed 100 characters."]})
 
@@ -72,7 +103,10 @@ class RegisterSerializer(serializers.Serializer):
         raw_display = attrs.get("displayName") if "displayName" in attrs else attrs.get("display_name")
         display_name = None
         if has_display and raw_display is not None:
-            trimmed_display = str(raw_display).strip()
+            raw_display_str = str(raw_display)
+            if has_unsupported_control_characters(raw_display_str, allow_line_breaks=False):
+                raise serializers.ValidationError({"displayName": ["The displayName field contains unsupported control characters."]})
+            trimmed_display = raw_display_str.strip()
             if not trimmed_display:
                 raise serializers.ValidationError({"displayName": ["Display name cannot be blank."]})
             if len(trimmed_display) > 80:
@@ -86,7 +120,7 @@ class RegisterSerializer(serializers.Serializer):
 
 
 class LoginSerializer(serializers.Serializer):
-    email = serializers.EmailField(max_length=320)
+    email = serializers.EmailField(max_length=320, validators=[validate_no_control_chars_single_line])
     password = serializers.CharField(
         min_length=8,
         max_length=72,
@@ -96,6 +130,7 @@ class LoginSerializer(serializers.Serializer):
     )
 
     def validate_email(self, value):
+        validate_no_control_chars_single_line(value)
         normalized = value.strip().lower()
         if not normalized or len(normalized) > 320:
             raise serializers.ValidationError("Email is invalid.")
@@ -129,6 +164,8 @@ class RefreshTokenRequestSerializer(serializers.Serializer):
 
 
 class CategorySerializer(serializers.ModelSerializer):
+    name = serializers.CharField(max_length=100, validators=[validate_no_control_chars_single_line])
+
     class Meta:
         model = Category
         fields = ["id", "name"]
@@ -142,8 +179,8 @@ class EnrollmentSerializer(serializers.ModelSerializer):
 
 
 class CreateEnrollmentSerializer(serializers.Serializer):
-    student_name = serializers.CharField(max_length=100)
-    student_email = serializers.EmailField(max_length=320)
+    student_name = serializers.CharField(max_length=100, validators=[validate_no_control_chars_single_line])
+    student_email = serializers.EmailField(max_length=320, validators=[validate_no_control_chars_single_line])
 
 
 class CreateRegistrationResponseSerializer(serializers.Serializer):
@@ -164,6 +201,7 @@ class CourseListSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True)
     enrollment_count = serializers.IntegerField(read_only=True, default=0)
     cover_image_url = serializers.SerializerMethodField()
+    price_usd = serializers.SerializerMethodField()
 
     class Meta:
         model = Course
@@ -171,6 +209,7 @@ class CourseListSerializer(serializers.ModelSerializer):
             "id",
             "title",
             "price",
+            "price_usd",
             "category",
             "category_name",
             "enrollment_count",
@@ -183,13 +222,30 @@ class CourseListSerializer(serializers.ModelSerializer):
             return f"/api/courses/{obj.id}/cover/"
         return None
 
+    def get_price_usd(self, obj) -> str | None:
+        from .services import CourseService
+        return CourseService.convert_price_to_usd(obj.price)
+
 
 class CourseDetailSerializer(serializers.ModelSerializer):
+    title = serializers.CharField(
+        max_length=200,
+        trim_whitespace=False,
+        validators=[validate_no_control_chars_single_line],
+    )
+    description = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=4000,
+        trim_whitespace=False,
+        validators=[validate_no_control_chars_multiline],
+    )
     category_name = serializers.CharField(source="category.name", read_only=True)
     organizer_id = serializers.UUIDField(read_only=True)
     enrollment_count = serializers.SerializerMethodField()
     registrationCount = serializers.SerializerMethodField()
     cover_image_url = serializers.SerializerMethodField()
+    price_usd = serializers.SerializerMethodField()
 
     class Meta:
         model = Course
@@ -198,6 +254,7 @@ class CourseDetailSerializer(serializers.ModelSerializer):
             "title",
             "description",
             "price",
+            "price_usd",
             "category",
             "category_name",
             "organizer_id",
@@ -206,6 +263,16 @@ class CourseDetailSerializer(serializers.ModelSerializer):
             "cover_image_url",
             "created_at",
         ]
+        read_only_fields = [
+            "id",
+            "organizer_id",
+            "created_at",
+        ]
+
+    def validate_title(self, value):
+        if not value.strip():
+            raise serializers.ValidationError("Title cannot be blank.")
+        return value
 
     def get_enrollment_count(self, obj) -> int:
         if hasattr(obj, "enrollment_count"):
@@ -219,3 +286,7 @@ class CourseDetailSerializer(serializers.ModelSerializer):
         if obj.cover_image_path:
             return f"/api/courses/{obj.id}/cover/"
         return None
+
+    def get_price_usd(self, obj) -> str | None:
+        from .services import CourseService
+        return CourseService.convert_price_to_usd(obj.price)

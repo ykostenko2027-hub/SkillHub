@@ -1,5 +1,6 @@
 import base64
 from datetime import timedelta
+from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import secrets
 import uuid
@@ -21,6 +22,7 @@ from .exceptions import (
     NotFoundException,
     ValidationException,
 )
+from .exchange_rate import exchange_rate_client
 from .models import Authority, RoleAuthorities, UserRole
 from .repositories import (
     CourseRepository,
@@ -85,11 +87,27 @@ class CourseService:
         return course
 
     @staticmethod
+    def convert_price_to_usd(price) -> str | None:
+        if price is None:
+            return None
+        rate_info = exchange_rate_client.get_rate("USD")
+        if rate_info is None or rate_info.rate <= 0:
+            return None
+        converted = (Decimal(str(price)) / rate_info.rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return str(converted)
+
+    @staticmethod
     def create_course(serializer, actor: CurrentActor):
         actor.require(Authority.EVENTS_CREATE)
         if UserRepository.get_by_id(actor.user_id) is None:
             raise NotFoundException("The authenticated account no longer exists.")
-        return serializer.save(organizer_id=actor.user_id)
+        title = serializer.validated_data["title"].strip()
+        description = (serializer.validated_data.get("description") or "").strip()
+        return serializer.save(
+            organizer_id=actor.user_id,
+            title=title,
+            description=description,
+        )
 
     @staticmethod
     def check_update_access(course, actor: CurrentActor):
@@ -98,6 +116,16 @@ class CourseService:
             Authority.EVENTS_UPDATE_OWN,
             Authority.EVENTS_UPDATE_ANY,
         )
+
+    @staticmethod
+    def update_course(course, serializer, actor: CurrentActor):
+        CourseService.check_update_access(course, actor)
+        save_kwargs = {}
+        if "title" in serializer.validated_data:
+            save_kwargs["title"] = serializer.validated_data["title"].strip()
+        if "description" in serializer.validated_data:
+            save_kwargs["description"] = (serializer.validated_data.get("description") or "").strip()
+        return serializer.save(**save_kwargs)
 
     @staticmethod
     def upload_cover(pk, file, actor: CurrentActor):

@@ -5,6 +5,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import extend_schema
 from rest_framework import filters, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from SkillHub.config import AppOptions
@@ -34,6 +35,7 @@ from .serializers import (
     RegisterSerializer,
     TokenResponseSerializer,
     UserDtoSerializer,
+    has_unsupported_control_characters,
 )
 from .services import (
     AuthService,
@@ -75,6 +77,20 @@ class CourseViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         return CourseService.get_courses()
 
+    def filter_queryset(self, queryset):
+        raw_search = self.request.query_params.get("search")
+        if raw_search is not None:
+            if len(raw_search) > 200:
+                raise ValidationError({"search": ["Search query must not exceed 200 characters."]})
+            if has_unsupported_control_characters(raw_search, allow_line_breaks=False):
+                raise ValidationError({"search": ["The search field contains unsupported control characters."]})
+            trimmed = raw_search.strip()
+            if trimmed != raw_search:
+                mutable = self.request.query_params.copy()
+                mutable["search"] = trimmed
+                self.request._request.GET = mutable
+        return super().filter_queryset(queryset)
+
     def get_object(self):
         return CourseService.get_course_or_404(self.kwargs["pk"])
 
@@ -102,7 +118,7 @@ class CourseViewSet(viewsets.ModelViewSet):
         CourseService.check_update_access(instance, actor)
         serializer = self.get_serializer(instance, data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
-        self.perform_update(serializer)
+        CourseService.update_course(instance, serializer, actor)
         return Response(serializer.data)
 
     def destroy(self, request, *args, **kwargs):

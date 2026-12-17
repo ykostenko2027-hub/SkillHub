@@ -1,3 +1,4 @@
+from rest_framework.exceptions import ParseError
 from rest_framework.views import exception_handler
 from rest_framework.response import Response
 from django.http import Http404
@@ -64,6 +65,10 @@ def rfc7807_exception_handler(exc, context):
         status_code = 403
         title = "Forbidden"
         detail = str(exc) or "You do not have permission for this resource."
+    elif isinstance(exc, ParseError):
+        status_code = 400
+        title = "Validation error"
+        detail = "Invalid JSON request body."
     else:
         response = exception_handler(exc, context)
         if response is not None:

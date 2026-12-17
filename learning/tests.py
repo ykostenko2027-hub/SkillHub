@@ -1,3 +1,4 @@
+from decimal import Decimal
 import logging
 import os
 import time
@@ -16,6 +17,7 @@ from .background_jobs import (
     confirmation_sender,
     job_status_store,
 )
+from .exchange_rate import ExchangeRate, exchange_rate_client
 from .models import (
     AppUser,
     Authority,
@@ -30,6 +32,14 @@ from .models import (
 from .repositories import UserRepository
 from .services import AuthService
 from .storage import LocalCoverImageStorage
+
+
+def setUpModule():
+    exchange_rate_client.cache.set("USD", ExchangeRate("USD", Decimal("40.00")), 3600)
+
+
+def tearDownModule():
+    exchange_rate_client.cache.clear()
 
 
 class ConfigurationTests(TestCase):
@@ -54,11 +64,20 @@ class ConfigurationTests(TestCase):
             with self.assertRaises(ImproperlyConfigured):
                 AppOptions.validate()
 
-            AppOptions.MAX_FILE_SIZE_MB = 101
+            AppOptions.MAX_FILE_SIZE_MB = 11
             with self.assertRaises(ImproperlyConfigured):
                 AppOptions.validate()
         finally:
             AppOptions.MAX_FILE_SIZE_MB = original
+
+    def test_validation_fails_on_empty_jwt_secret(self):
+        original = AppOptions.JWT_SECRET
+        try:
+            AppOptions.JWT_SECRET = ""
+            with self.assertRaises(ImproperlyConfigured):
+                AppOptions.validate()
+        finally:
+            AppOptions.JWT_SECRET = original
 
     def test_validation_fails_on_demo_key_in_production(self):
         orig_env = AppOptions.ENVIRONMENT
@@ -1187,3 +1206,236 @@ class GoogleOAuthTests(TestCase):
             conflict_res = self.client.get("/auth/google/callback", {"code": "c3", "state": state_c})
         self.assertEqual(conflict_res.status_code, status.HTTP_409_CONFLICT)
         self.assertIsNone(AppUser.objects.get(email="existing@example.com").google_id)
+
+
+class ExternalExchangeRateTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.category = Category.objects.create(name="Finance")
+        self.course = Course.objects.create(
+            title="Python Pro",
+            category=self.category,
+            price=Decimal("415.00"),
+        )
+        self.rate_logger = logging.getLogger("learning.exchange_rate")
+        self.orig_disabled = self.rate_logger.disabled
+        self.rate_logger.disabled = True
+
+    def tearDown(self):
+        self.rate_logger.disabled = self.orig_disabled
+        exchange_rate_client.cache.set("USD", ExchangeRate("USD", Decimal("40.00")), 3600)
+
+    def _start_stub_server(self, state):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                state["calls"] += 1
+                if state["delay"] > 0:
+                    time.sleep(state["delay"])
+                try:
+                    self.send_response(state["status"])
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(state["body"].encode("utf-8"))
+                except OSError:
+                    pass
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server
+
+    def test_nbu_client_caches_success_and_empty_result_but_not_transient_failures(self):
+        from .exchange_rate import InMemoryExchangeCache, NbuExchangeRateClient
+
+        state = {
+            "calls": 0,
+            "delay": 0,
+            "status": 200,
+            "body": '[{"r030":840,"txt":"Долар США","rate":41.5,"cc":"USD"}]',
+        }
+        server = self._start_stub_server(state)
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}"
+            client = NbuExchangeRateClient(
+                base_url=base_url,
+                timeout_seconds=0.3,
+                cache=InMemoryExchangeCache(max_size=10),
+            )
+
+            first = client.get_rate(" usd ")
+            second = client.get_rate("USD")
+            self.assertEqual(first, ExchangeRate("USD", Decimal("41.5")))
+            self.assertEqual(first, second)
+            self.assertEqual(state["calls"], 1)
+
+            state["status"] = 200
+            state["body"] = "[]"
+            missing1 = client.get_rate("XXX")
+            missing2 = client.get_rate("xxx")
+            self.assertIsNone(missing1)
+            self.assertIsNone(missing2)
+            self.assertEqual(state["calls"], 2)
+
+            state["status"] = 429
+            state["body"] = "Too Many Requests"
+            self.assertIsNone(client.get_rate("EUR"))
+
+            state["status"] = 200
+            state["body"] = '[{"cc":"EUR","rate":44.2}]'
+            recovered = client.get_rate("EUR")
+            self.assertEqual(recovered, ExchangeRate("EUR", Decimal("44.2")))
+
+            state["delay"] = 0.6
+            self.assertIsNone(client.get_rate("GBP"))
+
+            state["delay"] = 0
+            state["body"] = '[{"cc":"GBP","rate":52.0}]'
+            after_timeout = client.get_rate("GBP")
+            self.assertEqual(after_timeout, ExchangeRate("GBP", Decimal("52.0")))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_course_endpoints_return_price_usd_and_gracefully_degrade_to_null(self):
+        from unittest.mock import patch
+
+        with patch(
+            "learning.services.exchange_rate_client.get_rate",
+            return_value=ExchangeRate("USD", Decimal("41.50")),
+        ):
+            detail_res = self.client.get(f"/api/courses/{self.course.id}/")
+            self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(detail_res.data["price"], "415.00")
+            self.assertEqual(detail_res.data["price_usd"], "10.00")
+
+            list_res = self.client.get("/api/courses/")
+            self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(list_res.data["items"][0]["price_usd"], "10.00")
+
+        with patch("learning.services.exchange_rate_client.get_rate", return_value=None):
+            degraded_res = self.client.get(f"/api/courses/{self.course.id}/")
+            self.assertEqual(degraded_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(degraded_res.data["price"], "415.00")
+            self.assertIsNone(degraded_res.data["price_usd"])
+
+
+class InputProtectionAndAuditTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.category = Category.objects.create(name="Hardening")
+        self.org_dto = AuthService.register("org_sec@example.com", "Password1", "Олена", "Коваль")
+        UserRepository.grant_role(uuid.UUID(self.org_dto["id"]), UserRole.ORGANIZER)
+        self.tokens = AuthService.login("org_sec@example.com", "Password1")
+        self.auth = f"Bearer {self.tokens['accessToken']}"
+
+    def test_mass_assignment_ignored_on_register_and_course_create(self):
+        reg = self.client.post(
+            "/auth/register",
+            {
+                "email": "overpost@example.com",
+                "password": "DemoPassword23",
+                "firstName": "Оксана",
+                "lastName": "Коваль",
+                "roles": ["Admin"],
+                "authorities": ["UsersRolesManage"],
+                "createdAt": "2001-01-01T00:00:00Z",
+            },
+            format="json",
+        )
+        self.assertEqual(reg.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(reg.data["roles"], ["Attendee"])
+        user = AppUser.objects.get(email="overpost@example.com")
+        self.assertGreater(user.created_at.year, 2020)
+
+        foreign_id = str(uuid.uuid4())
+        course_res = self.client.post(
+            "/api/courses/",
+            {
+                "title": "  C# meetup  ",
+                "description": "  Перший абзац\nДругий абзац  ",
+                "price": "100.00",
+                "price_usd": "0.01",
+                "category": self.category.id,
+                "organizer_id": foreign_id,
+                "created_at": "2001-01-01T00:00:00Z",
+            },
+            format="json",
+            HTTP_AUTHORIZATION=self.auth,
+        )
+        self.assertEqual(course_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(course_res.data["title"], "C# meetup")
+        self.assertEqual(course_res.data["description"], "Перший абзац\nДругий абзац")
+        self.assertEqual(str(course_res.data["organizer_id"]), self.org_dto["id"])
+        self.assertEqual(course_res.data["price_usd"], "2.50")
+
+    def test_control_characters_rejected_and_search_trimmed(self):
+        bad_reg = self.client.post(
+            "/auth/register",
+            {
+                "email": "ctrl@example.com",
+                "password": "DemoPassword23",
+                "firstName": "Окса\nна",
+                "lastName": "Коваль",
+            },
+            format="json",
+        )
+        self.assertEqual(bad_reg.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(AppUser.objects.filter(email="ctrl@example.com").exists())
+
+        bad_title = self.client.post(
+            "/api/courses/",
+            {"title": "Bad\nTitle", "category": self.category.id, "price": "10.00"},
+            format="json",
+            HTTP_AUTHORIZATION=self.auth,
+        )
+        self.assertEqual(bad_title.status_code, status.HTTP_400_BAD_REQUEST)
+
+        bad_search = self.client.get("/api/courses/", {"search": "bad\nquery"})
+        self.assertEqual(bad_search.status_code, status.HTTP_400_BAD_REQUEST)
+
+        Course.objects.create(title="C# meetup", category=self.category)
+        trimmed_search = self.client.get("/api/courses/", {"search": "  C#  "})
+        self.assertEqual(trimmed_search.status_code, status.HTTP_200_OK)
+        self.assertEqual(trimmed_search.data["total_count"], 1)
+
+        space_password = self.client.post(
+            "/auth/login",
+            {"email": "org_sec@example.com", "password": "Password1 "},
+            format="json",
+        )
+        self.assertEqual(space_password.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_request_body_over_1mb_returns_413_and_invalid_type_returns_clean_400(self):
+        large_payload = '{"padding":"' + ("x" * (1024 * 1024)) + '"}'
+        res_413 = self.client.post(
+            "/auth/register",
+            data=large_payload,
+            content_type="application/json",
+        )
+        self.assertEqual(res_413.status_code, 413)
+        self.assertEqual(res_413["Content-Type"], "application/problem+json")
+        self.assertEqual(res_413.json()["title"], "Request body too large")
+
+        bad_type = self.client.post(
+            "/api/courses/",
+            {"title": "Course", "category": "text-instead-of-number"},
+            format="json",
+            HTTP_AUTHORIZATION=self.auth,
+        )
+        self.assertEqual(bad_type.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertNotIn("Traceback", str(bad_type.data))
+
+        bad_json = self.client.post(
+            "/api/courses/",
+            data="{broken-json",
+            content_type="application/json",
+            HTTP_AUTHORIZATION=self.auth,
+        )
+        self.assertEqual(bad_json.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(bad_json.data["detail"], "Invalid JSON request body.")
